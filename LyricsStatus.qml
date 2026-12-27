@@ -1,0 +1,194 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import qs.Common
+import qs.Services
+import qs.Modules.Plugins
+import qs.DCommon.Widgets
+
+PluginComponent {
+    id: root
+
+    pluginId: "lyricsStatus"
+
+    readonly property var activePlayer: MprisController.activePlayer
+    readonly property var lyrics: LyricsService.controller
+    readonly property bool playerAvailable: !!activePlayer
+    readonly property bool playing: playerAvailable && activePlayer.isPlaying
+    readonly property bool shouldSubscribe: playerAvailable && (!onlyWhenPlaying || playing)
+
+    readonly property bool onlyWhenPlaying: pluginData.onlyWhenPlaying ?? false
+    readonly property bool showIcon: pluginData.showIcon ?? true
+    readonly property bool showLoading: pluginData.showLoading ?? true
+    readonly property bool showFallbackTitle: pluginData.showFallbackTitle ?? true
+    readonly property int maxCharacters: Math.max(12, Number(pluginData.maxCharacters ?? 64))
+    readonly property int maxTextWidth: Math.max(80, Number(pluginData.maxTextWidth ?? 320))
+
+    readonly property string trackTitle: playerAvailable ? String(activePlayer.trackTitle || "") : ""
+    readonly property string trackArtist: playerAvailable ? String(activePlayer.trackArtist || "") : ""
+    readonly property string trackKey: playerAvailable ? (trackTitle + "\u0000" + trackArtist) : ""
+    readonly property string currentLine: {
+        if (!lyrics || !lyrics.synced)
+            return "";
+
+        const index = Number(lyrics.activeIndex ?? -1);
+        const line = index >= 0 && Array.isArray(lyrics.lines) && index < lyrics.lines.length ? lyrics.lines[index] : null;
+        return String(line?.x || "").replace(/\s*\n\s*/g, " / ").trim();
+    }
+    readonly property string plainLine: {
+        if (!lyrics || lyrics.synced || !Array.isArray(lyrics.plainLines))
+            return "";
+        for (const line of lyrics.plainLines) {
+            const value = String(line || "").trim();
+            if (value)
+                return value;
+        }
+        return "";
+    }
+    readonly property string lyricLine: currentLine || plainLine
+    readonly property string statusLine: {
+        if (!playerAvailable)
+            return "";
+        if (showLoading && lyrics?.pending)
+            return "Loading lyrics…";
+        if (lyricLine)
+            return lyricLine;
+        if (showFallbackTitle)
+            return trackTitle || trackArtist || "";
+        return "";
+    }
+    readonly property string displayText: {
+        if (statusLine.length <= maxCharacters)
+            return statusLine;
+        return statusLine.slice(0, Math.max(1, maxCharacters - 1)).replace(/\s+$/, "") + "…";
+    }
+    readonly property bool shouldDisplay: playerAvailable && displayText.length > 0 && shouldSubscribe
+    readonly property int effectiveIconSize: Theme.barIconSize(root.barThickness, -4, root.barConfig?.maximizeWidgetIcons, root.barConfig?.iconScale)
+
+    LyricsSubscription {
+        active: root.shouldSubscribe && LyricsService.allowed
+    }
+
+    horizontalBarPill: Component {
+        Item {
+            id: horizontal
+
+            readonly property real textWidth: Math.min(lyricText.implicitWidth, root.maxTextWidth)
+            implicitWidth: root.shouldDisplay ? contentRow.implicitWidth : 0
+            implicitHeight: contentRow.implicitHeight
+
+            Row {
+                id: contentRow
+                spacing: Theme.spacingXS
+                anchors.verticalCenter: parent.verticalCenter
+
+                DIcon {
+                    name: "lyrics"
+                    size: root.effectiveIconSize
+                    color: Theme.widgetTextColor
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: root.showIcon
+                }
+
+                StyledText {
+                    id: lyricText
+                    text: root.displayText
+                    width: horizontal.textWidth
+                    color: Theme.widgetTextColor
+                    font.pixelSize: Theme.barTextSize(root.barThickness, root.barConfig?.fontScale, root.barConfig?.maximizeWidgetText)
+                    font.weight: Font.Medium
+                    elide: Text.ElideRight
+                    wrapMode: Text.NoWrap
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+        }
+    }
+
+    verticalBarPill: Component {
+        Item {
+            id: vertical
+
+            implicitWidth: Math.max(root.effectiveIconSize, verticalText.implicitWidth)
+            implicitHeight: root.shouldDisplay ? iconColumn.implicitHeight : 0
+
+            Column {
+                id: iconColumn
+                spacing: Theme.spacingXXS
+                anchors.horizontalCenter: parent.horizontalCenter
+
+                DIcon {
+                    name: "lyrics"
+                    size: root.effectiveIconSize
+                    color: Theme.widgetTextColor
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: root.showIcon
+                }
+
+                StyledText {
+                    id: verticalText
+                    text: root.displayText
+                    width: Math.min(root.maxTextWidth, 128)
+                    color: Theme.widgetTextColor
+                    font.pixelSize: Theme.barTextSize(root.barThickness, root.barConfig?.fontScale, root.barConfig?.maximizeWidgetText)
+                    font.weight: Font.Medium
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+            }
+        }
+    }
+
+    popoutWidth: 420
+    popoutContent: Component {
+        PopoutComponent {
+            headerText: "Lyrics"
+            detailsText: root.trackArtist ? root.trackTitle + " · " + root.trackArtist : root.trackTitle
+
+            Column {
+                width: parent.width
+                spacing: Theme.spacingS
+
+                StyledText {
+                    width: parent.width
+                    text: root.lyricLine || root.statusLine || "No lyrics"
+                    color: Theme.primary
+                    font.pixelSize: Theme.fontSizeLarge
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                }
+
+                StyledText {
+                    width: parent.width
+                    text: root.lyrics?.state === "error" ? "Lyrics provider unavailable" : (root.lyrics?.state === "none" ? "No lyrics found" : "")
+                    color: Theme.surfaceVariantText
+                    font.pixelSize: Theme.fontSizeSmall
+                    visible: text.length > 0
+                    wrapMode: Text.Wrap
+                }
+
+                ListView {
+                    width: parent.width
+                    height: Math.min(contentHeight, 360)
+                    clip: true
+                    spacing: Theme.spacingXS
+                    model: root.lyrics?.synced ? (root.lyrics.lines || []) : (root.lyrics?.plainLines || [])
+
+                    delegate: StyledText {
+                        required property var modelData
+                        required property int index
+                        width: ListView.view.width
+                        text: root.lyrics?.synced ? String(modelData.x || "").replace(/\s*\n\s*/g, " / ") : String(modelData || "")
+                        color: root.lyrics?.synced && index === root.lyrics.activeIndex ? Theme.primary : Theme.surfaceText
+                        font.pixelSize: Theme.fontSizeMedium
+                        font.weight: root.lyrics?.synced && index === root.lyrics.activeIndex ? Font.DemiBold : Font.Normal
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+        }
+    }
+}
