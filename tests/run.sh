@@ -41,10 +41,15 @@ printf 'import QtQuick\nRectangle { clip: true }\n' > ClippingRectangle.qml
 qml_module Quickshell "$work/Singleton.qml"
 qml_module Quickshell.Widgets "$work/ClippingRectangle.qml"
 qml_module Quickshell.Services.Mpris "$fixtures/MprisPlayer.qml"
-qml_module qs.Common "$fixtures/Theme.qml"
+# Exercise the installed LyricsController's seek and clock logic without a backend.
+printf 'pragma Singleton\nimport QtQuick\nQtObject { property var enabledLyricsProviders: [] }\n' > MediaOptions.qml
+printf 'pragma Singleton\nimport QtQuick\nQtObject { property var capabilities: ["lyrics"]; property bool isConnected: false }\n' > DMSService.qml
+qml_module qs.Common "$fixtures/Theme.qml" "$work/MediaOptions.qml"
+qml_module qs.Modules.DDash "$fixtures/DashMetrics.qml"
 ln -s "$dms/Common/QmlUtils.js" qs/Common/
 qml_module qs.Modules.Plugins "$fixtures"/Plugin{Component,Settings}.qml "$dms"/Modules/Plugins/{PopoutComponent,ToggleSetting,SliderSetting}.qml
-qml_module qs.Services "$fixtures"/{MprisController,TrackArtService,LyricsService}.qml "$dms/Services/LyricsSubscription.qml"
+qml_module qs.Services "$fixtures"/{MprisController,TrackArtService,LyricsService}.qml \
+    "$work/DMSService.qml" "$dms"/Services/{LyricsSubscription,LyricsController}.qml
 qml_module qs.Widgets "$dms/Widgets/MediaArtBackdrop.qml"
 
 # Limit singleton initialization to the controls' dependencies, without starting desktop services.

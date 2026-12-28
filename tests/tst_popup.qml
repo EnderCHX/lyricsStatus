@@ -16,6 +16,15 @@ Item {
     Loader { id: popup; width: widget.popoutWidth - 32; sourceComponent: widget.popoutContent }
     MprisPlayer { id: secondPlayer; isPlaying: false; canGoNext: false; trackTitle: "第二个播放器" }
 
+    Component {
+        id: controllerFactory
+        LyricsController {
+            player: MprisController.activePlayer
+            playing: player?.isPlaying ?? false
+            track: ({length: 180})
+        }
+    }
+
     TestCase {
         name: "LyricsStatus"
         when: windowShown
@@ -36,8 +45,11 @@ Item {
         function init() {
             failOnWarning(/.*/);
             settings.saved = {};
+            player.canPlay = player.canSeek = true;
+            player.position = player.playCalls = 0;
             player.skipped = 0;
             secondPlayer.skipped = 0;
+            secondPlayer.position = secondPlayer.playCalls = 0;
             secondPlayer.isPlaying = false;
             player.isPlaying = player.canGoPrevious = player.canTogglePlaying = player.canGoNext = true;
             MprisController.activePlayer = player;
@@ -48,6 +60,114 @@ Item {
             LyricsService.controller = {synced: true, activeIndex: 0, lines: [{x: "测试"}]};
             tryCompare(view, "count", 1);
             verify(waitForPolish(popup.Window.window));
+        }
+
+        function loadTimedLyrics(lines) {
+            const controller = createTemporaryObject(controllerFactory, widget);
+            controller.lines = controller.prepareLines(lines, {});
+            controller.synced = true;
+            controller.state = "ready";
+            controller.requestedKey = controller.trackKey;
+            controller.requestedDuration = controller.duration;
+            controller.enabled = true;
+            LyricsService.controller = controller;
+            tryCompare(view, "count", lines.length);
+            verify(waitForPolish(popup.Window.window));
+            return controller;
+        }
+
+        function test_playFromLine() {
+            const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 15.25, x: "重复句"}, {t: 71.5, x: "重复句"}]);
+            const last = view.itemAtIndex(2);
+            mouseMove(last, 10, 8);
+            tryCompare(last.font, "underline", true);
+            mouseClick(last);
+            compare(player.position, 71.5);
+            compare(controller.activeIndex, 2);
+            compare(player.playCalls, 0);
+            player.isPlaying = false;
+            mouseClick(view.itemAtIndex(1));
+            compare(player.position, 15.25);
+            compare(controller.activeIndex, 1);
+            compare(player.playCalls, 1);
+            verify(player.isPlaying);
+            player.position = 18;
+            mouseClick(body.children[0]);
+            compare(player.position, 15.25);
+            mouseClick(view.itemAtIndex(0));
+            compare(player.position, 0.1); // DMS clamps a zero timestamp to the start.
+            compare(player.playCalls, 1);
+        }
+
+        function test_nonSeekableLyrics() {
+            player.isPlaying = false;
+            player.canSeek = false;
+            const controller = loadTimedLyrics([{t: 9.5, x: "同步歌词"}]);
+            const row = view.itemAtIndex(0);
+            mouseClick(row);
+            compare(player.position, 0);
+            player.canSeek = true;
+            controller.settling = true;
+            mouseClick(row);
+            compare(player.position, 0);
+            controller.settling = false;
+            player.canPlay = false;
+            mouseClick(row);
+            compare(player.position, 9.5);
+            compare(player.playCalls, 0);
+            LyricsService.controller = {synced: false, plainLines: ["纯文本"]};
+            verify(waitForPolish(popup.Window.window));
+            mouseClick(view.itemAtIndex(0));
+            mouseClick(body.children[0]);
+            compare(player.position, 9.5);
+            compare(player.playCalls, 0);
+        }
+
+        function test_playerChangesDuringTap() {
+            loadTimedLyrics([{t: 42, x: "测试行"}]);
+            const row = view.itemAtIndex(0);
+            mousePress(row);
+            MprisController.activePlayer = secondPlayer;
+            mouseRelease(row);
+            compare(player.position, 0);
+            compare(secondPlayer.position, 0);
+            compare(secondPlayer.playCalls, 0);
+        }
+
+        function test_currentLyricChangesDuringTap() {
+            const controller = loadTimedLyrics([{t: 1, x: "第一句"}, {t: 12, x: "第二句"}]);
+            controller.activeIndex = 0;
+            mousePress(body.children[0]);
+            controller.activeIndex = 1;
+            mouseRelease(body.children[0]);
+            compare(player.position, 0);
+            mouseClick(body.children[0]);
+            compare(player.position, 12);
+        }
+
+        function test_invalidCue() {
+            const controller = loadTimedLyrics([{t: 5, x: "测试行"}]);
+            player.isPlaying = false;
+            controller.lines = [{x: "无时间戳"}, {t: -1, x: "无效时间"}, {t: 10, x: "  "}];
+            tryCompare(view, "count", 3);
+            verify(waitForPolish(popup.Window.window));
+            for (let i = 0; i < view.count; ++i)
+                mouseClick(view.itemAtIndex(i));
+            compare(player.position, 0);
+            compare(player.playCalls, 0);
+        }
+
+        function test_scrollTimedLyrics() {
+            loadTimedLyrics(Array.from({length: 60}, (_, i) => ({t: 1 + i * 2, x: "测试行 " + i})));
+            const start = view.itemAtIndex(8);
+            mouseDrag(start, 40, 8, 0, -120, Qt.LeftButton, Qt.NoModifier, 10);
+            verify(view.contentY > view.originY);
+            compare(player.position, 0);
+            view.cancelFlick();
+            view.positionViewAtEnd();
+            verify(waitForPolish(popup.Window.window));
+            mouseClick(view.itemAtIndex(59));
+            compare(player.position, 119);
         }
 
         function insideCover(item) {

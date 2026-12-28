@@ -70,6 +70,54 @@ PluginComponent {
         active: root.shouldSubscribe && LyricsService.allowed
     }
 
+    component LyricText: StyledText {
+        id: line
+
+        required property int lineIndex
+        readonly property var cue: root.lyrics?.synced ? root.lyrics.lines?.[lineIndex] : null
+        readonly property bool seekable: root.playerAvailable && !!root.lyrics?.canSeekLines
+            && root.lyrics.player === root.activePlayer && !root.lyrics.settling
+            && Number.isFinite(cue?.t) && cue.t >= 0 && !!cue.x?.trim()
+
+        function playFromLine() {
+            if (!seekable)
+                return;
+            const player = root.activePlayer;
+            if (root.lyrics.seekToLine(lineIndex) && !player.isPlaying && player.canPlay)
+                player.play();
+        }
+
+        font.underline: seekable && hover.hovered
+        wrapMode: Text.Wrap
+        Accessible.role: seekable ? Accessible.Button : Accessible.StaticText
+        Accessible.name: text
+        Accessible.onPressAction: playFromLine()
+
+        HoverHandler {
+            id: hover
+            enabled: line.seekable
+            cursorShape: Qt.PointingHandCursor
+        }
+
+        TapHandler {
+            property var pressedPlayer
+            property var pressedCue
+
+            enabled: line.seekable
+            gesturePolicy: TapHandler.DragThreshold
+            onPressedChanged: {
+                if (pressed) {
+                    pressedPlayer = root.activePlayer;
+                    pressedCue = line.cue;
+                }
+            }
+            onTapped: {
+                if (pressedPlayer === root.activePlayer && pressedCue === line.cue)
+                    line.playFromLine();
+            }
+        }
+    }
+
     horizontalBarPill: Component {
         Item {
             id: horizontal
@@ -208,13 +256,13 @@ PluginComponent {
                     width: parent.width
                     spacing: Theme.spacingS
 
-                    StyledText {
+                    LyricText {
                         width: parent.width
+                        lineIndex: root.lyrics?.activeIndex ?? -1
                         text: root.lyricLine || root.statusLine || "No lyrics"
                         color: Theme.primary
                         font.pixelSize: Theme.fontSizeLarge
                         font.weight: Font.DemiBold
-                        wrapMode: Text.Wrap
                     }
 
                     StyledText {
@@ -233,15 +281,15 @@ PluginComponent {
                         spacing: Theme.spacingXS
                         model: root.lyrics?.synced ? (root.lyrics.lines || []) : (root.lyrics?.plainLines || [])
 
-                        delegate: StyledText {
+                        delegate: LyricText {
                             required property var modelData
                             required property int index
+                            lineIndex: index
                             width: ListView.view.width
                             text: root.lyrics?.synced ? String(modelData.x || "").replace(/\s*\n\s*/g, " / ") : String(modelData || "")
                             color: root.lyrics?.synced && index === root.lyrics.activeIndex ? Theme.primary : Theme.surfaceText
                             font.pixelSize: Theme.fontSizeMedium
                             font.weight: root.lyrics?.synced && index === root.lyrics.activeIndex ? Font.DemiBold : Font.Normal
-                            wrapMode: Text.Wrap
                         }
                     }
                 }
