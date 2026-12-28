@@ -4,14 +4,21 @@
 
 ## 安装
 
-将整个 `lyricsStatus` 目录复制到 DMS 的插件目录：
+在项目根目录执行以下命令，只复制插件文件和说明文档。
 
 ```sh
-mkdir -p ~/.config/dms/plugins
-cp -r lyricsStatus ~/.config/dms/plugins/
+install -Dm644 -t ~/.config/dms/plugins/lyricsStatus \
+    plugin.json LyricsStatus.qml LyricsStatusSettings.qml README.md
 ```
 
-然后重启 DMS，在 **Settings → Bar → Add Widget** 中添加 **Lyrics Status**。
+首次安装后重启 DMS，在 **Settings → Bar → Add Widget** 中添加 **Lyrics Status**。
+
+更新已启用的插件时，复制文件后运行以下命令。状态返回 `loaded` 表示已加载。
+
+```sh
+dms ipc call plugins reload lyricsStatus
+dms ipc call plugins status lyricsStatus
+```
 
 如果没有歌词，请在 DMS 的媒体设置中打开歌词功能，并启用至少一个歌词提供器。插件不直接向第三方歌词网站发送请求，歌曲信息由 DMS 内置服务按照其当前配置处理。
 
@@ -24,8 +31,11 @@ cp -r lyricsStatus ~/.config/dms/plugins/
 - **最大字符数** 控制状态栏文本的字符数。
 - **最大显示宽度** 限制状态栏文本占用的像素宽度。
 
-点击状态栏插件可以打开歌词弹出面板，查看当前歌曲的歌词列表。
-弹出面板会使用当前歌曲的专辑封面作为背景。没有可用封面时会自动保留默认背景。
+## 歌词弹窗
+
+点击状态栏插件可查看歌词列表。弹窗使用当前歌曲的专辑封面作为背景，没有可用封面时保留默认背景。
+
+右上角的三个按钮依次控制**上一首**、**播放或暂停**、**下一首**。中间的图标随播放状态切换，播放器不支持的操作会自动禁用。
 
 ## 说明
 

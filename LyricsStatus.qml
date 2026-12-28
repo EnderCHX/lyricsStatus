@@ -169,6 +169,41 @@ PluginComponent {
                 headerText: "Lyrics"
                 detailsText: root.trackArtist ? root.trackTitle + " · " + root.trackArtist : root.trackTitle
 
+                headerActions: Component {
+                    Row {
+                        spacing: Theme.spacingXS
+
+                        DActionButton {
+                            iconName: "skip_previous"
+                            tooltipText: "上一首"
+                            Accessible.name: tooltipText
+                            buttonSize: 36
+                            enabled: !!root.activePlayer?.canGoPrevious
+                            onClicked: root.activePlayer?.previous()
+                        }
+
+                        DActionButton {
+                            iconName: root.playing ? "pause" : "play_arrow"
+                            tooltipText: root.playing ? "暂停" : "播放"
+                            Accessible.name: tooltipText
+                            buttonSize: 36
+                            backgroundColor: Theme.primary
+                            iconColor: Theme.onPrimary
+                            enabled: !!root.activePlayer?.canTogglePlaying
+                            onClicked: root.activePlayer?.togglePlaying()
+                        }
+
+                        DActionButton {
+                            iconName: "skip_next"
+                            tooltipText: "下一首"
+                            Accessible.name: tooltipText
+                            buttonSize: 36
+                            enabled: !!root.activePlayer?.canGoNext
+                            onClicked: root.activePlayer?.next()
+                        }
+                    }
+                }
+
                 Column {
                     width: parent.width
                     spacing: Theme.spacingS
