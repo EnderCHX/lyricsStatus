@@ -5,6 +5,7 @@ import qs.Common
 import qs.Services
 import qs.Modules.Plugins
 import qs.DCommon.Widgets
+import qs.Widgets as Widgets
 
 PluginComponent {
     id: root
@@ -109,7 +110,7 @@ PluginComponent {
         Item {
             id: vertical
 
-            implicitWidth: Math.max(root.effectiveIconSize, verticalText.implicitWidth)
+            implicitWidth: root.showIcon ? Math.max(root.effectiveIconSize, verticalText.implicitWidth) : verticalText.implicitWidth
             implicitHeight: root.shouldDisplay ? iconColumn.implicitHeight : 0
 
             Column {
@@ -144,48 +145,69 @@ PluginComponent {
 
     popoutWidth: 420
     popoutContent: Component {
-        PopoutComponent {
-            headerText: "Lyrics"
-            detailsText: root.trackArtist ? root.trackTitle + " · " + root.trackArtist : root.trackTitle
+        Item {
+            id: popoutSurface
 
-            Column {
-                width: parent.width
-                spacing: Theme.spacingS
+            // Keep the text rectangle inside the cover's rounded corners, even at the end of the list.
+            readonly property real contentInset: Math.max(Theme.spacingM, Math.ceil(Math.min(Theme.windowRadius, width / 2) / 3))
+            implicitHeight: popoutColumn.implicitHeight + 2 * contentInset
 
-                StyledText {
+            Widgets.MediaArtBackdrop {
+                anchors.fill: parent
+                activePlayer: root.activePlayer
+                artUrl: root.playerAvailable && TrackArtService.artReadyFor(root.activePlayer) ? TrackArtService.resolvedArtUrl : ""
+                radius: Theme.windowRadius
+            }
+
+            PopoutComponent {
+                id: popoutColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: popoutSurface.contentInset
+                clip: true
+                headerText: "Lyrics"
+                detailsText: root.trackArtist ? root.trackTitle + " · " + root.trackArtist : root.trackTitle
+
+                Column {
                     width: parent.width
-                    text: root.lyricLine || root.statusLine || "No lyrics"
-                    color: Theme.primary
-                    font.pixelSize: Theme.fontSizeLarge
-                    font.weight: Font.DemiBold
-                    wrapMode: Text.Wrap
-                }
+                    spacing: Theme.spacingS
 
-                StyledText {
-                    width: parent.width
-                    text: root.lyrics?.state === "error" ? "Lyrics provider unavailable" : (root.lyrics?.state === "none" ? "No lyrics found" : "")
-                    color: Theme.surfaceVariantText
-                    font.pixelSize: Theme.fontSizeSmall
-                    visible: text.length > 0
-                    wrapMode: Text.Wrap
-                }
-
-                ListView {
-                    width: parent.width
-                    height: Math.min(contentHeight, 360)
-                    clip: true
-                    spacing: Theme.spacingXS
-                    model: root.lyrics?.synced ? (root.lyrics.lines || []) : (root.lyrics?.plainLines || [])
-
-                    delegate: StyledText {
-                        required property var modelData
-                        required property int index
-                        width: ListView.view.width
-                        text: root.lyrics?.synced ? String(modelData.x || "").replace(/\s*\n\s*/g, " / ") : String(modelData || "")
-                        color: root.lyrics?.synced && index === root.lyrics.activeIndex ? Theme.primary : Theme.surfaceText
-                        font.pixelSize: Theme.fontSizeMedium
-                        font.weight: root.lyrics?.synced && index === root.lyrics.activeIndex ? Font.DemiBold : Font.Normal
+                    StyledText {
+                        width: parent.width
+                        text: root.lyricLine || root.statusLine || "No lyrics"
+                        color: Theme.primary
+                        font.pixelSize: Theme.fontSizeLarge
+                        font.weight: Font.DemiBold
                         wrapMode: Text.Wrap
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        text: root.lyrics?.state === "error" ? "Lyrics provider unavailable" : (root.lyrics?.state === "none" ? "No lyrics found" : "")
+                        color: Theme.surfaceVariantText
+                        font.pixelSize: Theme.fontSizeSmall
+                        visible: text.length > 0
+                        wrapMode: Text.Wrap
+                    }
+
+                    ListView {
+                        width: parent.width
+                        height: Math.min(contentHeight, 360)
+                        clip: true
+                        spacing: Theme.spacingXS
+                        model: root.lyrics?.synced ? (root.lyrics.lines || []) : (root.lyrics?.plainLines || [])
+
+                        delegate: StyledText {
+                            required property var modelData
+                            required property int index
+                            width: ListView.view.width
+                            text: root.lyrics?.synced ? String(modelData.x || "").replace(/\s*\n\s*/g, " / ") : String(modelData || "")
+                            color: root.lyrics?.synced && index === root.lyrics.activeIndex ? Theme.primary : Theme.surfaceText
+                            font.pixelSize: Theme.fontSizeMedium
+                            font.weight: root.lyrics?.synced && index === root.lyrics.activeIndex ? Font.DemiBold : Font.Normal
+                            wrapMode: Text.Wrap
+                        }
                     }
                 }
             }
