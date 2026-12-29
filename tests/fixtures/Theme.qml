@@ -23,6 +23,8 @@ QtObject {
     property color outline: "#777"
     property real dividerWidth: 1
     property color primary: "yellow"
+    property color primaryContainer: "#494539"
+    property color accentOnPrimaryContainer: "#ffeda4"
     property color onPrimary: Qt.rgba(0, 0, 0, 1)
     property color surfaceVariantText: "#ddd"
     property color widgetTextColor: "#fff"
@@ -33,5 +35,8 @@ QtObject {
     property int focusRingOffset: 2
     function snap(value, dpr) { return Math.round(value * dpr) / dpr; }
     function barIconSize() { return 24; }
-    function barTextSize() { return 14; }
+    function barThickness(padding, dpr) { return 40 + padding; }
+    function barTextSize(thickness, scale, maximize) {
+        return Math.round((maximize ? fontSizeLarge : fontSizeMedium) * (scale ?? 1));
+    }
 }

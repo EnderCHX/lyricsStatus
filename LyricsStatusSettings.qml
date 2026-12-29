@@ -13,6 +13,13 @@ PluginSettings {
     pluginId: "lyricsStatus"
     property bool compact: false
     property var transientSurfaceTracker: null
+    // The standalone settings page previews the primary bar. A right click
+    // supplies the actual widget's size, including per-bar scaling.
+    property int defaultBarTextSize: {
+        const config = SettingsData.getPrimaryBarConfig();
+        const thickness = Theme.barThickness(config?.innerPadding ?? SettingsData.barInnerPaddingDefault, 1);
+        return Theme.barTextSize(thickness, config?.fontScale, config?.maximizeWidgetText);
+    }
 
     // ToggleSetting coerces non-empty strings (including "false") to true.
     function loadValue(key, fallback) {
@@ -85,26 +92,30 @@ PluginSettings {
         ]
     }
 
-    DCollapsibleSection {
+    component LyricStyleEditor: DCollapsibleSection {
         id: editor
-        objectName: "lyricStyleEditor"
+        required property bool bar
         width: parent.width
-        title: "弹窗歌词样式"
+        title: bar ? "状态栏歌词样式" : "弹窗歌词样式"
+        description: bar ? "横栏和竖栏共用此样式。字号过大时会自动缩小以适应栏宽或栏高。" : ""
         showBackground: true
 
-        readonly property string settingKey: statesGroup.model[statesGroup.currentIndex].key
+        readonly property string settingKey: bar ? "barLyricStyle" : statesGroup.model[statesGroup.currentIndex].key
+        readonly property string targetName: bar ? "状态栏" : statesGroup.model[statesGroup.currentIndex].text
         // The settings host loads this page independently of the bar widget.
         readonly property QtObject preview: QtObject {
             property var overrides: ({})
             readonly property bool current: editor.settingKey === "currentLyricStyle"
-            readonly property int minimumSize: 10
-            readonly property int maximumSize: 48
+            readonly property int minimumSize: editor.bar ? 8 : 10
+            readonly property int maximumSize: editor.bar ? 32 : 48
+            readonly property int defaultSize: editor.bar ? root.defaultBarTextSize : current ? Theme.fontSizeLarge : Theme.fontSizeMedium
+            readonly property color defaultColor: editor.bar ? Theme.widgetTextColor : current ? Theme.primary : Theme.surfaceText
             readonly property int size: Number.isInteger(overrides?.size) && overrides.size >= minimumSize && overrides.size <= maximumSize
-                ? overrides.size : current ? Theme.fontSizeLarge : Theme.fontSizeMedium
-            readonly property color color: validColor(overrides?.color) ? overrides.color : current ? Theme.primary : Theme.surfaceText
+                ? overrides.size : defaultSize
+            readonly property color color: validColor(overrides?.color) ? overrides.color : defaultColor
             readonly property string family: typeof overrides?.family === "string" && Qt.fontFamilies().includes(overrides.family)
                 ? overrides.family : ""
-            readonly property int weight: current ? Font.DemiBold : Font.Normal
+            readonly property int weight: editor.bar ? Font.Medium : current ? Font.DemiBold : Font.Normal
 
             function validColor(value) {
                 return typeof value === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value);
@@ -144,6 +155,7 @@ PluginSettings {
         DButtonGroup {
             id: statesGroup
             objectName: "lyricStates"
+            visible: !editor.bar
             Layout.fillWidth: true
             fillWidth: true
             checkEnabled: false
@@ -184,7 +196,7 @@ PluginSettings {
             DActionButton {
                 objectName: "resetLyricStyle"
                 iconName: "restart_alt"
-                tooltipText: "恢复“" + statesGroup.model[statesGroup.currentIndex].text + "”的默认样式"
+                tooltipText: "恢复" + editor.targetName + "歌词的默认样式"
                 enabled: Object.keys(editor.preview.overrides ?? {}).length > 0
                 onClicked: root.saveValue(editor.settingKey, {})
             }
@@ -203,7 +215,7 @@ PluginSettings {
             DSlider {
                 objectName: "lyricSize"
                 Layout.fillWidth: true
-                Accessible.name: "歌词字号"
+                Accessible.name: editor.targetName + "歌词字号"
                 minimum: editor.preview.minimumSize
                 maximum: editor.preview.maximumSize
                 unit: " px"
@@ -243,7 +255,7 @@ PluginSettings {
             DTextField {
                 objectName: "lyricColor"
                 Layout.fillWidth: true
-                Accessible.name: "歌词颜色"
+                Accessible.name: editor.targetName + "歌词颜色"
                 placeholderText: "#RRGGBB"
                 maximumLength: 9
                 text: editor.preview.color.toString()
@@ -258,7 +270,7 @@ PluginSettings {
             DActionButton {
                 objectName: "pickLyricColor"
                 iconName: "colorize"
-                tooltipText: "选择歌词颜色"
+                tooltipText: "选择" + editor.targetName + "歌词颜色"
                 backgroundColor: editor.preview.color
                 iconColor: 0.299 * backgroundColor.r + 0.587 * backgroundColor.g + 0.114 * backgroundColor.b > 0.5 ? "black" : "white"
                 enabled: !!PopoutService.colorPickerModal
@@ -266,12 +278,22 @@ PluginSettings {
                     const save = editor.saveField;
                     const picker = PopoutService.colorPickerModal;
                     picker.selectedColor = editor.preview.color;
-                    picker.pickerTitle = statesGroup.model[statesGroup.currentIndex].text + "歌词颜色";
+                    picker.pickerTitle = editor.targetName + "歌词颜色";
                     picker.onColorSelectedCallback = color => save("color", color.toString());
                     picker.show(true);
                 }
             }
         }
+    }
+
+    LyricStyleEditor {
+        objectName: "lyricStyleEditor"
+        bar: false
+    }
+
+    LyricStyleEditor {
+        objectName: "barLyricStyleEditor"
+        bar: true
     }
 
     ToggleSetting {

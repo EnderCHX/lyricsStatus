@@ -37,20 +37,32 @@ PluginComponent {
     component LyricStyle: QtObject {
         property bool current: false
         required property var overrides
+        property int minimumSize: 10
+        property int maximumSize: 48
+        property int defaultSize: current ? Theme.fontSizeLarge : Theme.fontSizeMedium
+        property color defaultColor: current ? Theme.primary : Theme.surfaceText
+        property int weight: current ? Font.DemiBold : Font.Normal
 
         readonly property bool customSize: Number.isInteger(overrides?.size)
-            && overrides.size >= 10 && overrides.size <= 48
+            && overrides.size >= minimumSize && overrides.size <= maximumSize
         readonly property bool customColor: typeof overrides?.color === "string"
             && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(overrides.color)
         readonly property string requestedFamily: typeof overrides?.family === "string" ? overrides.family : ""
         readonly property string family: requestedFamily && Qt.fontFamilies().includes(requestedFamily) ? requestedFamily : ""
-        readonly property int size: customSize ? overrides.size : current ? Theme.fontSizeLarge : Theme.fontSizeMedium
-        readonly property color color: customColor ? overrides.color : current ? Theme.primary : Theme.surfaceText
-        readonly property int weight: current ? Font.DemiBold : Font.Normal
+        readonly property int size: customSize ? overrides.size : defaultSize
+        readonly property color color: customColor ? overrides.color : defaultColor
         readonly property int secondarySize: customSize ? Math.round(size * 0.85) : current ? Theme.fontSizeMedium : Theme.fontSizeSmall
         readonly property color secondaryColor: customColor ? color : Theme.surfaceVariantText
     }
 
+    readonly property LyricStyle barStyle: LyricStyle {
+        overrides: root.pluginData.barLyricStyle
+        minimumSize: 8
+        maximumSize: 32
+        defaultSize: root.textSize
+        defaultColor: Theme.widgetTextColor
+        weight: Font.Medium
+    }
     readonly property LyricStyle playedStyle: LyricStyle { overrides: root.pluginData.playedLyricStyle }
     readonly property LyricStyle currentStyle: LyricStyle { current: true; overrides: root.pluginData.currentLyricStyle }
     readonly property LyricStyle upcomingStyle: LyricStyle { overrides: root.pluginData.upcomingLyricStyle }
@@ -438,19 +450,28 @@ PluginComponent {
         readonly property real extra: visualizer.active && !backdrop
             ? (stacked ? visualizer.height + Theme.spacingXXS : visualizer.width + Theme.spacingXS) : 0
 
-        implicitWidth: stacked ? label.implicitWidth : label.width + extra
+        // VerticalFit leaves implicitWidth at the requested font size.
+        readonly property real textWidth: label.customFont && !stacked ? Math.min(label.contentWidth, label.width) : label.width
+        implicitWidth: stacked ? label.implicitWidth : textWidth + extra
         implicitHeight: label.height + (stacked ? extra : 0)
         width: stacked ? label.width : implicitWidth
 
         StyledText {
             id: label
+            readonly property bool customFont: root.barStyle.customSize || !!root.barStyle.family
             x: !block.stacked && !block.trailing ? block.extra : 0
             y: block.stacked && !block.trailing ? block.extra : 0
-            width: block.stacked ? Math.min(root.maxTextWidth, 128) : Math.min(implicitWidth, root.maxTextWidth)
+            width: block.stacked ? Math.min(root.maxTextWidth, customFont ? root.widgetThickness : 128)
+                : Math.min(implicitWidth, root.maxTextWidth)
+            height: customFont && !block.stacked ? Math.min(implicitHeight, root.widgetThickness) : implicitHeight
             text: root.displayText
-            color: Theme.widgetTextColor
-            font.pixelSize: Theme.barTextSize(root.barThickness, root.barConfig?.fontScale, root.barConfig?.maximizeWidgetText)
-            font.weight: Font.Medium
+            color: root.barStyle.color
+            font.family: root.barStyle.family || resolvedFontFamily
+            font.pixelSize: customFont && block.stacked
+                ? Math.min(root.barStyle.size, Math.max(minimumPixelSize, Math.floor(width))) : root.barStyle.size
+            font.weight: root.barStyle.weight
+            fontSizeMode: customFont && !block.stacked ? Text.VerticalFit : Text.FixedSize
+            minimumPixelSize: root.barStyle.minimumSize
             horizontalAlignment: block.stacked ? Text.AlignHCenter : Text.AlignLeft
             elide: Text.ElideRight
             wrapMode: block.stacked ? Text.Wrap : Text.NoWrap
@@ -462,7 +483,7 @@ PluginComponent {
             active: block.visible && !!outputMonitor.node
             z: -1
             width: block.stacked ? Math.min(label.width, Math.max(0, root.widgetThickness - 4))
-                : block.backdrop ? label.width : Math.max(18, Math.round(root.effectiveIconSize * 1.25))
+                : block.backdrop ? block.textWidth : Math.max(18, Math.round(root.effectiveIconSize * 1.25))
             height: block.stacked ? (block.backdrop ? label.height : label.font.pixelSize + 2)
                 : Math.min(label.height, Math.max(0, root.widgetThickness - 4))
             x: block.stacked ? (block.width - width) / 2 : block.trailing ? block.width - width : 0
@@ -582,6 +603,7 @@ PluginComponent {
                         onLoaded: attachSettings(item)
                         function attachSettings(page) {
                             page.compact = true;
+                            page.defaultBarTextSize = Qt.binding(() => root.textSize);
                             page.transientSurfaceTracker = settingsPopout.transientSurfaceTracker;
                             // Let the sliders finish initializing before they can write settings.
                             page.pluginService = Qt.binding(() => root.pluginService);
@@ -598,29 +620,55 @@ PluginComponent {
             id: popoutSurface
 
             property var parentPopout: null
+            readonly property bool showing: visible && (parentPopout?.shouldBeVisible ?? true)
             // Keep the text rectangle inside the cover's rounded corners, even at the end of the list.
             readonly property real contentInset: Math.max(Theme.spacingM, Math.ceil(Math.min(Theme.windowRadius, width / 2) / 3))
             implicitHeight: popoutColumn.implicitHeight + 2 * contentInset
 
             Widgets.MediaArtBackdrop {
+                id: backdrop
                 anchors.fill: parent
                 activePlayer: root.activePlayer
                 artUrl: root.playerAvailable && TrackArtService.artReadyFor(root.activePlayer) ? TrackArtService.resolvedArtUrl : ""
                 radius: Theme.windowRadius
             }
 
-            PopoutComponent {
+            Column {
                 id: popoutColumn
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.margins: popoutSurface.contentInset
                 clip: true
-                headerText: "Lyrics"
-                detailsText: root.trackArtist ? root.trackTitle + " · " + root.trackArtist : root.trackTitle
 
-                headerActions: Component {
+                Item {
+                    width: parent.width
+                    height: 40
+
+                    Widgets.MediaArtwork {
+                        id: albumArt
+                        anchors.left: parent.left
+                        anchors.leftMargin: Theme.spacingS
+                        width: parent.height
+                        height: width
+                        cornerRadius: width / 2
+                        artUrl: backdrop.artUrl
+                        Accessible.ignored: true
+
+                        NumberAnimation on rotation {
+                            from: 0
+                            to: 360
+                            duration: 16000
+                            loops: Animation.Infinite
+                            running: albumArt.hasRenderedImage && albumArt.artUrl !== "" && !Theme.reduceMotion
+                            paused: running && (!root.playing || !popoutSurface.showing || !albumArt.Window.window?.visible)
+                            onStopped: albumArt.rotation = 0
+                        }
+                    }
+
                     Row {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
                         spacing: Theme.spacingXS
 
                         DActionButton {
@@ -665,6 +713,17 @@ PluginComponent {
 
                 StyledText {
                     width: parent.width
+                    leftPadding: Theme.spacingS
+                    bottomPadding: Theme.spacingS
+                    text: root.trackArtist ? root.trackTitle + " · " + root.trackArtist : root.trackTitle
+                    visible: text.length > 0
+                    font.pixelSize: Theme.fontSizeMedium
+                    color: Theme.surfaceVariantText
+                    wrapMode: Text.WordWrap
+                }
+
+                StyledText {
+                    width: parent.width
                     visible: transcript.count === 0
                     text: root.lyrics?.state === "error" ? "Lyrics provider unavailable"
                         : root.lyrics?.state === "none" ? "No lyrics found" : root.statusLine || "No lyrics"
@@ -688,7 +747,7 @@ PluginComponent {
                     cacheBuffer: 0
                     boundsBehavior: Flickable.StopAtBounds
 
-                    readonly property bool showing: visible && (popoutSurface.parentPopout?.shouldBeVisible ?? true)
+                    readonly property bool showing: visible && popoutSurface.showing
                     readonly property int activeLine: root.lyrics?.synced ? root.lyrics.activeIndex ?? -1 : -1
                     property bool browsing: false
                     property bool positioned: false

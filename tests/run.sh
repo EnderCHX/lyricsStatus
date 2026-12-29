@@ -66,7 +66,7 @@ ln -s "$dms/Common/QmlUtils.js" qs/Common/
 qml_module qs.Modules.Plugins "$dms"/Modules/Plugins/{BasePill,PluginComponent,PluginSettings,PluginPopout,PopoutComponent,ToggleSetting,SliderSetting}.qml
 qml_module qs.Services "$fixtures"/{MprisController,TrackArtService,LyricsService,PluginService,AudioService,PopoutService}.qml \
     "$work"/{DMSService,BlurService,BarWidgetService,CompositorService}.qml "$dms"/Services/{LyricsSubscription,LyricsController}.qml
-qml_module qs.Widgets "$dms"/Widgets/{MediaArtBackdrop,DDivider}.qml "$fixtures/DPopout.qml"
+qml_module qs.Widgets "$dms"/Widgets/{MediaArtBackdrop,MediaArtwork,DDivider}.qml "$fixtures/DPopout.qml"
 
 # Limit singleton initialization to the controls' dependencies, without starting desktop services.
 mkdir -p qs/DCommon/Common
