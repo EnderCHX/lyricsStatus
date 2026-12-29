@@ -14,7 +14,7 @@ done
 [[ -n "$dms" ]] || { echo '请先启动 DMS。' >&2; exit 1; }
 "$qt/qmllint" -W 0 -I "$modules" -I /usr/share/dux-qt-runtime/qml LyricsStatus.qml LyricsStatusSettings.qml
 
-# Use DMS's controls and layout, but keep settings and playback inside the test process.
+# Use DMS's controls and layout, but isolate settings, playback and translation requests.
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp LyricsStatus.qml LyricsStatusSettings.qml tests/tst_popup.qml "$work"
@@ -40,6 +40,7 @@ printf 'import QtQuick\nQtObject { default property list<QtObject> data }\n' > S
 printf 'import QtQuick\nRectangle { clip: true }\n' > ClippingRectangle.qml
 qml_module Quickshell "$work/Singleton.qml"
 qml_module Quickshell.Widgets "$work/ClippingRectangle.qml"
+qml_module Quickshell.Io "$fixtures"/{Process,ProcessLog,StdioCollector}.qml
 qml_module Quickshell.Services.Mpris "$fixtures/MprisPlayer.qml"
 # Exercise the installed LyricsController's seek and clock logic without a backend.
 printf 'pragma Singleton\nimport QtQuick\nQtObject { property var enabledLyricsProviders: [] }\n' > MediaOptions.qml

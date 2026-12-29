@@ -15,6 +15,9 @@
     "requires_dms": ">=2.1.2",
     "permissions": [
         "settings_read",
-        "settings_write"
+        "settings_write",
+        "mpris_control",
+        "process",
+        "network"
     ]
 }

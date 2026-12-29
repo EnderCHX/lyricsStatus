@@ -50,6 +50,13 @@ PluginSettings {
         defaultValue: true
     }
 
+    ToggleSetting {
+        settingKey: "translateLyrics"
+        label: "将外文歌词翻译成中文"
+        description: "开启后会通过 curl 将含外文的歌词逐行发送给 Google 翻译。有译文时，状态栏只显示译文，弹窗同时显示原文。"
+        defaultValue: false
+    }
+
     SliderSetting {
         settingKey: "maxCharacters"
         label: "最大字符数"

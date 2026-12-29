@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import Quickshell.Io
 import qs.Common
 import qs.Services
 import qs.Modules.Plugins
@@ -22,31 +23,26 @@ PluginComponent {
     readonly property bool showIcon: pluginData.showIcon ?? true
     readonly property bool showLoading: pluginData.showLoading ?? true
     readonly property bool showFallbackTitle: pluginData.showFallbackTitle ?? true
+    readonly property bool translateLyrics: pluginData.translateLyrics === true
     readonly property int maxCharacters: Math.max(12, Number(pluginData.maxCharacters ?? 64))
     readonly property int maxTextWidth: Math.max(80, Number(pluginData.maxTextWidth ?? 320))
 
     readonly property string trackTitle: playerAvailable ? String(activePlayer.trackTitle || "") : ""
     readonly property string trackArtist: playerAvailable ? String(activePlayer.trackArtist || "") : ""
-    readonly property string trackKey: playerAvailable ? (trackTitle + "\u0000" + trackArtist) : ""
-    readonly property string currentLine: {
-        if (!lyrics || !lyrics.synced)
+    readonly property var lyricLines: lyrics?.synced ? lyrics.lines : lyrics?.plainLines
+    readonly property string originalLyric: {
+        if (!lyrics || !Array.isArray(lyricLines))
             return "";
-
-        const index = Number(lyrics.activeIndex ?? -1);
-        const line = index >= 0 && Array.isArray(lyrics.lines) && index < lyrics.lines.length ? lyrics.lines[index] : null;
-        return String(line?.x || "").replace(/\s*\n\s*/g, " / ").trim();
-    }
-    readonly property string plainLine: {
-        if (!lyrics || lyrics.synced || !Array.isArray(lyrics.plainLines))
-            return "";
-        for (const line of lyrics.plainLines) {
-            const value = String(line || "").trim();
+        if (lyrics.synced)
+            return originalLineText(lyricLines[lyrics.activeIndex], true);
+        for (const line of lyricLines) {
+            const value = originalLineText(line, false);
             if (value)
                 return value;
         }
         return "";
     }
-    readonly property string lyricLine: currentLine || plainLine
+    readonly property string lyricLine: translationFor(originalLyric) || originalLyric
     readonly property string statusLine: {
         if (!playerAvailable)
             return "";
@@ -66,14 +62,146 @@ PluginComponent {
     readonly property bool shouldDisplay: playerAvailable && displayText.length > 0 && shouldSubscribe
     readonly property int effectiveIconSize: Theme.barIconSize(root.barThickness, -4, root.barConfig?.maximizeWidgetIcons, root.barConfig?.iconScale)
 
+    function originalLineText(line, synced) {
+        const value = synced ? line?.x : line;
+        return String(value || "").replace(/\s*\n\s*/g, " / ").trim();
+    }
+
+    function translationFor(original) {
+        return translateLyrics ? translationCache.get(original) || "" : "";
+    }
+
+    // DMS replaces the arrays on the same controller when it loads or updates lyrics.
+    // The active index changes much more often and must not restart the queue.
+    property var translationCache: new Map()
+    readonly property var translationQueue: new Set()
+    property var activeTranslation: null
+    property int translationFailures: 0
+    readonly property var translationLines: {
+        if (!translateLyrics || !subscription.active || !lyrics || lyrics.pending || lyrics.settling || lyrics.refreshPending)
+            return null;
+        if (lyrics.player !== undefined && lyrics.player !== activePlayer)
+            return null;
+        return lyricLines;
+    }
+
+    onTranslationLinesChanged: {
+        if (activeTranslation) {
+            const previous = activeTranslation;
+            activeTranslation = null;
+            previous.running = false;
+            previous.destroy();
+        }
+        translationQueue.clear();
+        translationCache = new Map();
+        translationFailures = 0;
+        // DMS can update synced, lines and plainLines together in one event.
+        if (translationLines?.length)
+            Qt.callLater(prepareTranslations);
+    }
+
+    function hasForeignText(text) {
+        // Cased alphabets plus common scripts without case. Skip Han-only lines,
+        // numbers and punctuation, which need no translation.
+        return text.toLowerCase() !== text.toUpperCase()
+            || /[\u05d0-\u05ea\u0620-\u064a\u066e-\u06d3\u0904-\u0d7f\u0e01-\u0e46\u1100-\u11ff\u3041-\u3096\u30a1-\u30fa\uac00-\ud7a3\uff66-\uff9d]/.test(text);
+    }
+
+    function parseTranslationResponse(payload) {
+        try {
+            const parts = JSON.parse(payload)?.[0];
+            if (!Array.isArray(parts) || !parts.every(part => Array.isArray(part) && typeof part[0] === "string"))
+                return "";
+            return parts.map(part => part[0]).join("").trim();
+        } catch (error) {
+            return "";
+        }
+    }
+
+    function prepareTranslations() {
+        if (!translationLines)
+            return;
+        for (const line of translationLines) {
+            const text = originalLineText(line, lyrics.synced);
+            if (hasForeignText(text))
+                translationQueue.add(text);
+        }
+        translateNext();
+    }
+
+    function translateNext() {
+        if (!translationLines || activeTranslation || !translationQueue.size)
+            return;
+        const current = lyrics.synced ? originalLineText(translationLines[lyrics.activeIndex], true) : "";
+        const text = translationQueue.has(current) ? current : translationQueue.values().next().value;
+        translationQueue.delete(text);
+        activeTranslation = translationProcess.createObject(root, {sourceText: text});
+        activeTranslation.running = true;
+    }
+
+    function finishTranslation(process, exitCode) {
+        if (process !== activeTranslation)
+            return;
+        const translated = exitCode === 0 ? parseTranslationResponse(process.output) : "";
+        translationFailures = translated ? 0 : translationFailures + 1;
+        if (translated && translated !== process.sourceText) {
+            translationCache.set(process.sourceText, translated);
+            translationCacheChanged();
+        }
+        activeTranslation = null;
+        process.destroy();
+        // Avoid launching curl for every remaining line when the service is down.
+        if (translationFailures >= 3)
+            translationQueue.clear();
+        else
+            translateNext();
+    }
+
+    Component {
+        id: translationProcess
+
+        Process {
+            id: translationProc
+            required property string sourceText
+            property string output: ""
+
+            // Keep lyrics out of process arguments and ignore user curl configuration.
+            command: ["curl", "-q", "--fail", "--silent", "--max-time", "12", "--max-filesize", "65536", "--get",
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t",
+                "--data-urlencode", "q@-"]
+            stdinEnabled: true
+            onStarted: {
+                if (root.activeTranslation === translationProc)
+                    translationProc.write(sourceText);
+                stdinEnabled = false;
+            }
+            onRunningChanged: {
+                // If curl cannot start, Quickshell never emits started or exited.
+                if (!running && stdinEnabled && root.activeTranslation === translationProc) {
+                    root.translationQueue.clear();
+                    root.finishTranslation(translationProc, -1);
+                }
+            }
+            stdout: StdioCollector {
+                onStreamFinished: translationProc.output = text || ""
+            }
+            onExited: exitCode => root.finishTranslation(translationProc, exitCode)
+        }
+    }
+
     LyricsSubscription {
+        id: subscription
         active: root.shouldSubscribe && LyricsService.allowed
     }
 
-    component LyricText: StyledText {
+    component LyricText: Column {
         id: line
 
         required property int lineIndex
+        required property string originalText
+        property bool heading: false
+        readonly property string translation: root.translationFor(originalText)
+        readonly property bool highlighted: heading || (!!root.lyrics?.synced && lineIndex === root.lyrics.activeIndex)
         readonly property var cue: root.lyrics?.synced ? root.lyrics.lines?.[lineIndex] : null
         readonly property bool seekable: root.playerAvailable && !!root.lyrics?.canSeekLines
             && root.lyrics.player === root.activePlayer && !root.lyrics.settling
@@ -87,11 +215,33 @@ PluginComponent {
                 player.play();
         }
 
-        font.underline: seekable && hover.hovered
-        wrapMode: Text.Wrap
+        spacing: Theme.spacingXXS
         Accessible.role: seekable ? Accessible.Button : Accessible.StaticText
-        Accessible.name: text
+        Accessible.name: translation ? translation + "\n" + originalText : primary.text
         Accessible.onPressAction: playFromLine()
+
+        StyledText {
+            id: primary
+            width: line.width
+            text: line.translation || line.originalText || (line.heading ? root.statusLine || "No lyrics" : "")
+            color: line.highlighted ? Theme.primary : Theme.surfaceText
+            font.pixelSize: line.heading ? Theme.fontSizeLarge : Theme.fontSizeMedium
+            font.weight: line.highlighted ? Font.DemiBold : Font.Normal
+            font.underline: line.seekable && hover.hovered
+            wrapMode: Text.Wrap
+            Accessible.ignored: true
+        }
+
+        StyledText {
+            width: line.width
+            text: line.translation ? line.originalText : ""
+            visible: text.length > 0
+            color: Theme.surfaceVariantText
+            font.pixelSize: line.heading ? Theme.fontSizeMedium : Theme.fontSizeSmall
+            font.underline: primary.font.underline
+            wrapMode: Text.Wrap
+            Accessible.ignored: true
+        }
 
         HoverHandler {
             id: hover
@@ -259,10 +409,8 @@ PluginComponent {
                     LyricText {
                         width: parent.width
                         lineIndex: root.lyrics?.activeIndex ?? -1
-                        text: root.lyricLine || root.statusLine || "No lyrics"
-                        color: Theme.primary
-                        font.pixelSize: Theme.fontSizeLarge
-                        font.weight: Font.DemiBold
+                        originalText: root.originalLyric
+                        heading: true
                     }
 
                     StyledText {
@@ -278,18 +426,15 @@ PluginComponent {
                         width: parent.width
                         height: Math.min(contentHeight, 360)
                         clip: true
-                        spacing: Theme.spacingXS
-                        model: root.lyrics?.synced ? (root.lyrics.lines || []) : (root.lyrics?.plainLines || [])
+                        spacing: root.translateLyrics ? Theme.spacingS : Theme.spacingXS
+                        model: root.lyricLines || []
 
                         delegate: LyricText {
                             required property var modelData
                             required property int index
                             lineIndex: index
                             width: ListView.view.width
-                            text: root.lyrics?.synced ? String(modelData.x || "").replace(/\s*\n\s*/g, " / ") : String(modelData || "")
-                            color: root.lyrics?.synced && index === root.lyrics.activeIndex ? Theme.primary : Theme.surfaceText
-                            font.pixelSize: Theme.fontSizeMedium
-                            font.weight: root.lyrics?.synced && index === root.lyrics.activeIndex ? Font.DemiBold : Font.Normal
+                            originalText: root.originalLineText(modelData, root.lyrics?.synced)
                         }
                     }
                 }

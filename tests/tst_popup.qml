@@ -1,5 +1,6 @@
 import QtQuick
 import QtTest
+import Quickshell.Io
 import Quickshell.Services.Mpris
 import qs.Common
 import qs.DCommon.Common
@@ -30,12 +31,12 @@ Item {
         when: windowShown
 
         readonly property var player: MprisController.player
-        readonly property var cover: popup.item.children[0]
-        readonly property var column: popup.item.children[1]
-        readonly property var header: column.children[0]
-        readonly property var buttons: header.children[1].item.children
-        readonly property var body: column.children[column.children.length - 1]
-        readonly property var view: body.children[body.children.length - 1]
+        readonly property var cover: popup.item?.children[0]
+        readonly property var column: popup.item?.children[1]
+        readonly property var header: column?.children[0]
+        readonly property var buttons: header?.children[1].item.children
+        readonly property var body: column?.children[column.children.length - 1]
+        readonly property var view: body?.children[body.children.length - 1]
 
         function initTestCase() {
             // DCommon's spring animations normally use Quickshell's native solver.
@@ -45,6 +46,9 @@ Item {
         function init() {
             failOnWarning(/.*/);
             settings.saved = {};
+            LyricsService.allowed = true;
+            ProcessLog.starts = 0;
+            ProcessLog.failToStart = false;
             player.canPlay = player.canSeek = true;
             player.position = player.playCalls = 0;
             player.skipped = 0;
@@ -80,7 +84,7 @@ Item {
             const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 15.25, x: "重复句"}, {t: 71.5, x: "重复句"}]);
             const last = view.itemAtIndex(2);
             mouseMove(last, 10, 8);
-            tryCompare(last.font, "underline", true);
+            tryCompare(last.children[0].font, "underline", true);
             mouseClick(last);
             compare(player.position, 71.5);
             compare(controller.activeIndex, 2);
@@ -178,6 +182,246 @@ Item {
             verify(dx >= 0 && dy >= 0, "outside cover");
             verify(Math.hypot(Math.max(0, r - dx), Math.max(0, r - dy)) <= r + 0.01,
                    "crosses rounded corner at radius " + r);
+        }
+
+        function expectRequest(text) {
+            tryVerify(() => !!ProcessLog.current);
+            const request = ProcessLog.current;
+            compare(request.input, text);
+            verify(!request.stdinEnabled);
+            verify(request.command.includes("q@-"));
+            verify(!request.command.join(" ").includes(text));
+            return request;
+        }
+
+        function checkPopupLine(row, main, original = "") {
+            verify(!!row && row.children.length >= 2, "Missing lyric labels");
+            const primary = row.children[0];
+            const secondary = row.children[1];
+            compare(primary.text, main);
+            compare(secondary.text, original);
+            compare(secondary.visible, !!original);
+            compare(row.Accessible.name, original ? main + "\n" + original : main);
+            if (original)
+                verify(secondary.font.pixelSize < primary.font.pixelSize);
+        }
+
+        function test_translationToggle() {
+            const toggle = Array.from(settings.children).find(child => child.settingKey === "translateLyrics");
+            verify(!!toggle);
+            tryCompare(toggle, "isInitialized", true);
+            compare(toggle.value, false);
+            LyricsService.controller = {
+                synced: true,
+                activeIndex: 0,
+                lines: [{x: "Hello world"}, {x: "你好"}, {x: "こんにちは"}, {x: "… 123 🎵"}]
+            };
+            verify(waitForPolish(popup.Window.window));
+            compare(ProcessLog.starts, 0);
+            mouseClick(toggle, 12, 12);
+            tryCompare(widget, "translateLyrics", true);
+            const first = expectRequest("Hello world");
+            compare(widget.displayText, "Hello world");
+            checkPopupLine(body.children[0], "Hello world");
+            first.finish('[[["你好，","Hello"],["世界","world"]],null,"en"]');
+            compare(widget.displayText, "你好，世界");
+            compare(horizontal.item.children[0].children[1].text, "你好，世界");
+            compare(vertical.item.children[0].children[1].text, "你好，世界");
+            checkPopupLine(body.children[0], "你好，世界", "Hello world");
+            checkPopupLine(view.itemAtIndex(0), "你好，世界", "Hello world");
+            checkPopupLine(view.itemAtIndex(1), "你好");
+            expectRequest("こんにちは").finish('[[["您好"]]]');
+            checkPopupLine(view.itemAtIndex(2), "您好", "こんにちは");
+            compare(ProcessLog.starts, 2);
+            mouseClick(toggle, 12, 12);
+            tryCompare(widget, "translateLyrics", false);
+            compare(widget.displayText, "Hello world");
+            checkPopupLine(body.children[0], "Hello world");
+            checkPopupLine(view.itemAtIndex(0), "Hello world");
+        }
+
+        function test_openAfterTranslation() {
+            player.isPlaying = false;
+            const controller = loadTimedLyrics([{t: 0, x: "First"}, {t: 12, x: "Second"}]);
+            popup.active = false;
+            try {
+                settings.saved = {translateLyrics: true};
+                expectRequest("First").finish('[[["第一句"]]]');
+                expectRequest("Second").finish('[[["第二句"]]]');
+                controller.activeIndex = 1;
+                compare(horizontal.item.children[0].children[1].text, "第二句");
+                compare(vertical.item.children[0].children[1].text, "第二句");
+            } finally {
+                popup.active = true;
+            }
+            verify(waitForPolish(popup.Window.window));
+            checkPopupLine(body.children[0], "第二句", "Second");
+            checkPopupLine(view.itemAtIndex(0), "第一句", "First");
+            checkPopupLine(view.itemAtIndex(1), "第二句", "Second");
+            compare(ProcessLog.starts, 2);
+        }
+
+        function test_translationDuringSeek() {
+            const controller = loadTimedLyrics([
+                {t: 1, x: "First"}, {t: 12, x: "Repeated"}, {t: 23, x: "Last"}, {t: 34, x: "Repeated"}
+            ]);
+            controller.activeIndex = 1;
+            settings.saved = {translateLyrics: true};
+            const first = expectRequest("Repeated");
+            mouseClick(view.itemAtIndex(2));
+            compare(controller.activeIndex, 2);
+            first.finish('[[["重复"]]]');
+            checkPopupLine(view.itemAtIndex(1), "重复", "Repeated");
+            checkPopupLine(view.itemAtIndex(3), "重复", "Repeated");
+            expectRequest("Last").finish('[[["末行"]]]');
+            compare(widget.displayText, "末行");
+            checkPopupLine(body.children[0], "末行", "Last");
+            expectRequest("First").finish('[[["首行"]]]');
+            compare(ProcessLog.starts, 3);
+            verify(waitForPolish(popup.Window.window));
+            mouseClick(view.itemAtIndex(3).children[1]);
+            compare(player.position, 34);
+            compare(widget.displayText, "重复");
+            checkPopupLine(body.children[0], "重复", "Repeated");
+            mouseClick(view.itemAtIndex(1).children[0]);
+            compare(player.position, 12);
+            player.position = 14;
+            mouseClick(body.children[0].children[1]);
+            compare(player.position, 12);
+        }
+
+        function test_translationPlainAndFailures() {
+            LyricsService.controller = {synced: false, plainLines: ["", "  A & B + 1  ", "Bad", "Offline", "Next", "Unchanged"]};
+            settings.saved = {translateLyrics: true};
+            expectRequest("A & B + 1").finish('[[["甲和乙加一"]]]');
+            compare(widget.displayText, "甲和乙加一");
+            checkPopupLine(body.children[0], "甲和乙加一", "A & B + 1");
+            expectRequest("Bad").finish('[[[{"invalid":true}]]]');
+            expectRequest("Offline").finish('[[["忽略"]]]', 28);
+            expectRequest("Next").finish('[[["下一行"]]]');
+            expectRequest("Unchanged").finish('[[["Unchanged"]]]');
+            verify(waitForPolish(popup.Window.window));
+            checkPopupLine(view.itemAtIndex(1), "甲和乙加一", "A & B + 1");
+            checkPopupLine(view.itemAtIndex(2), "Bad");
+            checkPopupLine(view.itemAtIndex(3), "Offline");
+            checkPopupLine(view.itemAtIndex(4), "下一行", "Next");
+            checkPopupLine(view.itemAtIndex(5), "Unchanged");
+            mouseClick(view.itemAtIndex(4).children[1]);
+            compare(player.position, 0);
+            compare(ProcessLog.starts, 5);
+        }
+
+        function test_bilingualLayoutAndScroll() {
+            popup.width = 290;
+            const original = "This is a long test sentence that needs several lines in a narrow window.";
+            const translated = "这是一段很长的测试文本，在较窄的窗口里应该自动换行。";
+            loadTimedLyrics(Array.from({length: 30}, (_, i) => ({t: 2 * i, x: original})));
+            settings.saved = {translateLyrics: true, maxCharacters: 12};
+            expectRequest(original).finish(JSON.stringify([[[translated]]]));
+            compare(widget.displayText, translated.slice(0, 11) + "…");
+            verify(waitForPolish(popup.Window.window));
+            for (const row of [body.children[0], view.itemAtIndex(0)]) {
+                checkPopupLine(row, translated, original);
+                const main = row.children[0];
+                const source = row.children[1];
+                verify(main.lineCount > 1 && source.lineCount > 1);
+                verify(source.y >= main.y + main.height);
+                verify(source.y + source.height <= row.height + 1);
+            }
+            insideCover(column);
+            insideCover(view);
+            mouseDrag(view.itemAtIndex(1).children[1], 20, 8, 0, -90, Qt.LeftButton, Qt.NoModifier, 10);
+            verify(view.contentY > view.originY);
+            compare(player.position, 0);
+            view.cancelFlick();
+            view.positionViewAtEnd();
+            verify(waitForPolish(popup.Window.window));
+            const last = view.itemAtIndex(29);
+            checkPopupLine(last, translated, original);
+            verify(last.mapToItem(view, 0, last.height).y <= view.height + 1);
+            mouseClick(last.children[1]);
+            compare(player.position, 58);
+            compare(ProcessLog.starts, 1);
+        }
+
+        function test_translationUnavailable() {
+            LyricsService.controller = {synced: false, plainLines: ["First", "Second", "Third", "Fourth"]};
+            settings.saved = {translateLyrics: true};
+            expectRequest("First").finish("not JSON");
+            expectRequest("Second").finish("", 22);
+            expectRequest("Third").finish("", 22);
+            compare(widget.displayText, "First");
+            compare(ProcessLog.current, null);
+            compare(ProcessLog.starts, 3);
+            LyricsService.controller = {synced: false, plainLines: ["Restored"]};
+            expectRequest("Restored").finish('[[["已恢复"]]]');
+            compare(widget.displayText, "已恢复");
+        }
+
+        function test_translationMissingCurl() {
+            ProcessLog.failToStart = true;
+            LyricsService.controller = {synced: false, plainLines: ["Original", "Skipped"]};
+            settings.saved = {translateLyrics: true};
+            tryCompare(ProcessLog, "starts", 1);
+            compare(widget.displayText, "Original");
+            compare(widget.activeTranslation, null);
+        }
+
+        function test_translationSourceReplaced() {
+            const controller = loadTimedLyrics([{t: 0, x: "Before"}, {t: 6, x: "Skipped"}]);
+            settings.saved = {translateLyrics: true};
+            const previous = expectRequest("Before");
+            controller.lines = controller.prepareLines([{t: 0, x: "After"}], {});
+            verify(!previous.running);
+            previous.finish('[[["过期"]]]');
+            expectRequest("After").finish('[[["更新"]]]');
+            compare(widget.displayText, "更新");
+            checkPopupLine(body.children[0], "更新", "After");
+            controller.plainLines = ["Plain"];
+            controller.synced = false;
+            expectRequest("Plain").finish('[[["纯文本"]]]');
+            compare(widget.displayText, "纯文本");
+            checkPopupLine(body.children[0], "纯文本", "Plain");
+            compare(ProcessLog.starts, 3);
+        }
+
+        function test_translationSwitchPlayer() {
+            LyricsService.controller = {player: player, synced: false, plainLines: ["Shared", "Old"]};
+            settings.saved = {translateLyrics: true};
+            const pending = expectRequest("Shared");
+            MprisController.activePlayer = secondPlayer;
+            verify(!pending.running);
+            pending.finish('[[["旧译文"]]]');
+            wait(0); // Process queued Qt.callLater callbacks before the new lyrics arrive.
+            compare(ProcessLog.starts, 1);
+            LyricsService.controller = {player: secondPlayer, synced: false, plainLines: ["Shared"]};
+            const next = expectRequest("Shared");
+            compare(widget.displayText, "Shared");
+            next.finish('[[["新译文"]]]');
+            compare(widget.displayText, "新译文");
+            compare(ProcessLog.starts, 2);
+        }
+
+        function test_translationPrivacy() {
+            LyricsService.controller = {synced: false, plainLines: ["Local", "Ignored"]};
+            settings.saved = {translateLyrics: "false"};
+            wait(0);
+            compare(ProcessLog.starts, 0);
+            LyricsService.allowed = false;
+            settings.saved = {translateLyrics: true, onlyWhenPlaying: true};
+            wait(0);
+            compare(ProcessLog.starts, 0);
+            player.isPlaying = false;
+            LyricsService.allowed = true;
+            wait(0);
+            compare(ProcessLog.starts, 0);
+            player.isPlaying = true;
+            const pending = expectRequest("Local");
+            settings.saved = {translateLyrics: false};
+            verify(!pending.running);
+            pending.finish('[[["过期"]]]');
+            compare(widget.displayText, "Local");
+            compare(ProcessLog.starts, 1);
         }
 
         function test_layout_data() {
