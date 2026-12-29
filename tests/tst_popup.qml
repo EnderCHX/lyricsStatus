@@ -69,6 +69,7 @@ Item {
             PluginService.saved = {};
             tryCompare(AudioService, "monitors", 0);
             AudioService.pipewireReady = true;
+            AudioService.output.levels = null;
             AudioService.output.level = 0;
             headphones.level = 0;
             AudioService.sink = AudioService.output;
@@ -971,37 +972,101 @@ Item {
             compare(AudioService.monitors, 1);
         }
 
+        function waveformBars(waveform) {
+            return Array.from(waveform.children).filter(item => item.index !== undefined);
+        }
+
         function test_visualizerWaveform() {
             Theme.reduceMotion = true;
             LyricsService.controller = {synced: false, plainLines: ["波形测试".repeat(10)]};
             PluginService.saved = {showVisualizer: true};
             verify(waitForPolish(popup.Window.window));
             const waveform = horizontalWaveform.item;
-            const bars = () => Array.from(waveform.children).filter(item => item.index !== undefined);
-            compare(bars().length, 6);
             const width = horizontal.implicitWidth;
-            const side = bars();
+            const side = waveformBars(waveform);
+            compare(side.length, 6);
             verify(side.every(bar => bar.height === 2));
             // A transient shorter than the sample interval should still appear once.
             AudioService.output.level = 1.5;
             AudioService.output.level = 0.25;
-            tryCompare(side[5], "height", waveform.height);
-            tryCompare(side[4], "height", waveform.height);
-            compare(side[5].height, Math.round(waveform.height / 2));
+            tryVerify(() => side[5].height > waveform.height * 0.4);
+            const hit = side[5].height;
+            tryCompare(side[4], "height", hit);
+            const afterHit = side[5].height;
+            verify(afterHit < hit / 2);
             compare(horizontal.implicitWidth, width);
             PluginService.saved = {showVisualizer: true, visualizerPosition: "background"};
             verify(waitForPolish(popup.Window.window));
-            const background = bars();
+            const background = waveformBars(waveform);
             verify(background.length > 6 && background.length <= 48);
             compare(background[0].height, 0);
-            compare(background[background.length - 1].height, Math.round(waveform.height / 2));
+            compare(background[background.length - 1].height, afterHit);
             AudioService.sink = headphones;
             verify(background.every(bar => bar.height === 0));
             Theme.reduceMotion = false;
             headphones.level = 1;
-            tryCompare(background[background.length - 1], "height", waveform.height);
+            tryVerify(() => background[background.length - 1].height > waveform.height * 0.4);
             headphones.level = 0;
             tryCompare(background[background.length - 1], "height", 0);
+        }
+
+        function test_visualizerCompressedMusic_data() {
+            return [
+                {tag: "near-full", base: 0.98, limited: false},
+                {tag: "one-channel-limited", base: 0.98, limited: true},
+                {tag: "same-peak-each-tick", base: 0.96, limited: false, repeated: true},
+                {tag: "above-full", base: 1.01, limited: false}
+            ];
+        }
+
+        function test_visualizerCompressedMusic(data) {
+            Theme.reduceMotion = true;
+            PluginService.saved = {showVisualizer: true};
+            verify(waitForPolish(popup.Window.window));
+            const monitor = findChild(widget, "peakMonitor");
+            // Step through exact ticks so the six columns always cover one beat.
+            for (let beat = 0; beat < 4; ++beat) {
+                for (const rise of [0, 0.005, 0.015, 0.02, 0.015, 0.005]) {
+                    if (data.repeated)
+                        AudioService.output.levels = [1, 1];
+                    const value = data.base + rise;
+                    AudioService.output.levels = [data.limited ? 1 : value, value];
+                    monitor.sample();
+                }
+            }
+            for (const loader of [horizontalWaveform, verticalWaveform]) {
+                const heights = waveformBars(loader.item).map(bar => bar.height);
+                const high = Math.max(...heights);
+                const low = Math.min(...heights);
+                verify(high - low >= Math.round(loader.height * 0.3), heights.join(","));
+                verify(heights[3] > heights[0] && heights[3] > heights[5]);
+                verify(high < loader.height && low >= 2);
+            }
+        }
+
+        function test_visualizerSteadyAndSilent() {
+            Theme.reduceMotion = true;
+            PluginService.saved = {showVisualizer: true};
+            verify(waitForPolish(popup.Window.window));
+            const monitor = findChild(widget, "peakMonitor");
+            const bars = waveformBars(horizontalWaveform.item);
+            function hold(level) {
+                AudioService.output.level = level;
+                for (let i = 0; i <= monitor.capacity; ++i)
+                    monitor.sample();
+                const height = bars[0].height;
+                verify(bars.every(bar => bar.height === height));
+                return height;
+            }
+            const loud = hold(1);
+            verify(loud > horizontalWaveform.height * 0.35 && loud < horizontalWaveform.height * 0.75);
+            const quiet = hold(0.25);
+            verify(quiet > 2 && quiet < loud);
+            compare(hold(0), 2);
+            compare(monitor.samples.length, 0);
+            AudioService.output.level = 1;
+            monitor.sample();
+            compare(bars[5].height, loud);
         }
 
         function test_visualizerSubscription() {
