@@ -10,12 +10,18 @@ Item {
     width: 900
     height: 950
 
-    LyricsStatusSettings { id: settings; x: 450; width: 420 }
-    LyricsStatus { id: widget; pluginData: settings.saved }
+    LyricsStatusSettings {
+        id: settings
+        x: 450
+        width: 420
+        Component.onCompleted: pluginService = PluginService
+    }
+    LyricsStatus { id: widget; z: 1; pluginService: PluginService }
     Loader { id: horizontal; sourceComponent: widget.horizontalBarPill }
     Loader { id: vertical; sourceComponent: widget.verticalBarPill }
-    Loader { id: popup; width: widget.popoutWidth - 32; sourceComponent: widget.popoutContent }
+    Loader { id: popup; y: 80; width: widget.popoutWidth - 32; sourceComponent: widget.popoutContent }
     MprisPlayer { id: secondPlayer; isPlaying: false; canGoNext: false; trackTitle: "第二个播放器" }
+    QtObject { id: headphones; property real level: 0 }
 
     Component {
         id: controllerFactory
@@ -31,12 +37,20 @@ Item {
         when: windowShown
 
         readonly property var player: MprisController.player
+        readonly property var horizontalBlock: horizontal.item.children[0].children[1]
+        readonly property var verticalBlock: vertical.item.children[0].children[1]
+        readonly property var horizontalLabel: horizontalBlock.children[0]
+        readonly property var verticalLabel: verticalBlock.children[0]
+        readonly property var horizontalWaveform: horizontalBlock.children[1]
+        readonly property var verticalWaveform: verticalBlock.children[1]
         readonly property var cover: popup.item?.children[0]
         readonly property var column: popup.item?.children[1]
         readonly property var header: column?.children[0]
-        readonly property var buttons: header?.children[1].item.children
-        readonly property var body: column?.children[column.children.length - 1]
-        readonly property var view: body?.children[body.children.length - 1]
+        readonly property var actions: header?.children[1].item.children
+        readonly property var followButton: actions?.[0]
+        readonly property var buttons: actions ? Array.from(actions).slice(1) : []
+        readonly property var emptyLabel: column?.children[column.children.length - 2]
+        readonly property var view: column?.children[column.children.length - 1]
 
         function initTestCase() {
             // DCommon's spring animations normally use Quickshell's native solver.
@@ -45,7 +59,19 @@ Item {
 
         function init() {
             failOnWarning(/.*/);
-            settings.saved = {};
+            PopoutManager.current?.close();
+            widget.surfaceContext = null;
+            widget.visible = true;
+            widget.axis = null;
+            widget.barConfig = null;
+            widget.parentScreen = null;
+            SettingsData.audioVisualizerEnabled = false;
+            PluginService.saved = {};
+            tryCompare(AudioService, "monitors", 0);
+            AudioService.pipewireReady = true;
+            AudioService.output.level = 0;
+            headphones.level = 0;
+            AudioService.sink = AudioService.output;
             LyricsService.allowed = true;
             ProcessLog.starts = 0;
             ProcessLog.failToStart = false;
@@ -58,6 +84,7 @@ Item {
             player.isPlaying = player.canGoPrevious = player.canTogglePlaying = player.canGoNext = true;
             MprisController.activePlayer = player;
             Theme.windowRadius = 24;
+            Theme.reduceMotion = false;
             popup.width = widget.popoutWidth - 32;
             TrackArtService.ready = true;
             TrackArtService.resolvedArtUrl = "";
@@ -96,7 +123,7 @@ Item {
             compare(player.playCalls, 1);
             verify(player.isPlaying);
             player.position = 18;
-            mouseClick(body.children[0]);
+            mouseClick(view.itemAtIndex(controller.activeIndex));
             compare(player.position, 15.25);
             mouseClick(view.itemAtIndex(0));
             compare(player.position, 0.1); // DMS clamps a zero timestamp to the start.
@@ -122,7 +149,6 @@ Item {
             LyricsService.controller = {synced: false, plainLines: ["纯文本"]};
             verify(waitForPolish(popup.Window.window));
             mouseClick(view.itemAtIndex(0));
-            mouseClick(body.children[0]);
             compare(player.position, 9.5);
             compare(player.playCalls, 0);
         }
@@ -139,14 +165,21 @@ Item {
         }
 
         function test_currentLyricChangesDuringTap() {
-            const controller = loadTimedLyrics([{t: 1, x: "第一句"}, {t: 12, x: "第二句"}]);
-            controller.activeIndex = 0;
-            mousePress(body.children[0]);
-            controller.activeIndex = 1;
-            mouseRelease(body.children[0]);
+            player.isPlaying = false;
+            const controller = loadTimedLyrics(Array.from({length: 60}, (_, i) => ({t: 2 * i, x: "测试行 " + i})));
+            controller.activeIndex = 30;
+            tryVerify(() => centered(30));
+            const row = view.itemAtIndex(30);
+            const before = view.contentY;
+            mousePress(row);
+            controller.activeIndex = 31;
+            wait(400);
+            compare(view.contentY, before);
+            mouseRelease(row);
             compare(player.position, 0);
-            mouseClick(body.children[0]);
-            compare(player.position, 12);
+            tryVerify(() => centered(31));
+            mouseClick(view.itemAtIndex(31));
+            compare(player.position, 62);
         }
 
         function test_invalidCue() {
@@ -163,15 +196,119 @@ Item {
 
         function test_scrollTimedLyrics() {
             loadTimedLyrics(Array.from({length: 60}, (_, i) => ({t: 1 + i * 2, x: "测试行 " + i})));
-            const start = view.itemAtIndex(8);
+            const before = view.contentY;
+            const start = view.itemAtIndex(3);
             mouseDrag(start, 40, 8, 0, -120, Qt.LeftButton, Qt.NoModifier, 10);
-            verify(view.contentY > view.originY);
+            verify(view.contentY > before);
+            verify(view.browsing);
             compare(player.position, 0);
             view.cancelFlick();
             view.positionViewAtEnd();
             verify(waitForPolish(popup.Window.window));
             mouseClick(view.itemAtIndex(59));
             compare(player.position, 119);
+            verify(!view.browsing);
+        }
+
+        function centered(index) {
+            const row = view.itemAtIndex(index);
+            return !!row && row.highlighted && Math.abs(row.mapToItem(view, 0, row.height / 2).y - view.height / 2) <= 1;
+        }
+
+        function test_followPlayback() {
+            player.isPlaying = false;
+            const controller = loadTimedLyrics(Array.from({length: 80}, (_, i) => ({
+                t: i === 33 ? 64.65 : i * 2, x: "测试行 " + i
+            })));
+            tryVerify(() => centered(0));
+            verify(controller.seekToLine(32));
+            tryVerify(() => centered(32));
+            compare(view.itemAtIndex(32).children[0].font.pixelSize, Theme.fontSizeLarge);
+            compare(view.itemAtIndex(31).children[0].font.pixelSize, Theme.fontSizeMedium);
+            const start = view.contentY;
+            player.isPlaying = true;
+            tryCompare(controller, "activeIndex", 33);
+            player.isPlaying = false;
+            tryVerify(() => view.contentY > start && !centered(33));
+            tryVerify(() => centered(33));
+            verify(!view.browsing && !followButton.visible);
+            compare(player.playCalls, 0);
+            verify(controller.seekToLine(79));
+            tryVerify(() => centered(79));
+            verify(controller.seekToLine(0));
+            tryVerify(() => centered(0));
+            popup.active = false;
+            try {
+                verify(controller.seekToLine(48));
+            } finally {
+                popup.active = true;
+            }
+            tryVerify(() => centered(48));
+        }
+
+        function test_browseAndReturn() {
+            player.isPlaying = false;
+            const controller = loadTimedLyrics(Array.from({length: 80}, (_, i) => ({t: i * 2, x: "浏览 " + i})));
+            verify(controller.seekToLine(24));
+            tryVerify(() => centered(24));
+            mouseWheel(view, 40, 90, 0, -360);
+            tryVerify(() => view.browsing && !view.moving);
+            const position = view.contentY;
+            verify(followButton.visible);
+            compare(followButton.Accessible.name, "回到当前歌词");
+            verify(controller.seekToLine(36));
+            wait(400);
+            compare(view.contentY, position);
+            mouseClick(followButton);
+            tryVerify(() => centered(36));
+            verify(!view.browsing && !followButton.visible);
+            compare(player.position, 72);
+            compare(player.playCalls, 0);
+            mouseWheel(view, 40, 90, 0, 360);
+            tryVerify(() => view.browsing && !view.moving);
+            tryVerify(() => !view.browsing && centered(36), 5000);
+        }
+
+        function test_followWrappedTranslations() {
+            player.isPlaying = false;
+            popup.width = 290;
+            const controller = loadTimedLyrics(Array.from({length: 64}, (_, i) => ({
+                t: i * 2, x: i === 32 ? "Wrapped line" : "短句 " + i
+            })));
+            verify(controller.seekToLine(32));
+            tryVerify(() => centered(32));
+            const before = view.itemAtIndex(32).height;
+            PluginService.saved = {translateLyrics: true, lyricAlignment: "right"};
+            expectRequest("Wrapped line").finish(JSON.stringify([[["需要自动换行的测试文本".repeat(5)]]]));
+            tryVerify(() => view.itemAtIndex(32)?.height > before * 2 && centered(32));
+            popup.width = 388;
+            verify(waitForPolish(popup.Window.window));
+            tryVerify(() => centered(32));
+            controller.activeIndex = 33;
+            wait(80);
+            controller.activeIndex = 30;
+            tryVerify(() => centered(30));
+            compare(ProcessLog.starts, 1);
+        }
+
+        function test_scrollSourceChanges() {
+            Theme.reduceMotion = true;
+            player.isPlaying = false;
+            const lines = Array.from({length: 60}, (_, i) => ({t: i * 2, x: "歌词 " + i}));
+            const controller = loadTimedLyrics(lines);
+            controller.activeIndex = 20;
+            tryVerify(() => centered(20));
+            controller.activeIndex = 21;
+            tryVerify(() => centered(21), 100);
+            mouseWheel(view, 40, 90, 0, -240);
+            tryVerify(() => view.browsing);
+            LyricsService.controller = {synced: false, plainLines: lines.map(line => line.x)};
+            tryVerify(() => view.atYBeginning && !view.browsing && !followButton.visible);
+            mouseWheel(view, 40, 90, 0, -240);
+            tryVerify(() => !view.moving && view.contentY > view.originY);
+            verify(!view.browsing && !followButton.visible);
+            LyricsService.controller = {synced: true, activeIndex: 40, lines};
+            tryVerify(() => centered(40));
         }
 
         function insideCover(item) {
@@ -206,8 +343,708 @@ Item {
                 verify(secondary.font.pixelSize < primary.font.pixelSize);
         }
 
+        function control(page, key) {
+            return Array.from(page.content).find(child => child.settingKey === key);
+        }
+
+        function dialogContents(dialog) {
+            const panel = dialog.item.children[0].children[0].item;
+            const scroll = panel.children[panel.children.length - 1];
+            const loader = Array.from(scroll.contentItem.children).find(child => child instanceof Loader);
+            return {panel, scroll, page: loader.item, loader};
+        }
+
+        function selectChoice(page, key, label) {
+            const group = control(page, key);
+            const button = Array.from(group.children).find(child => child.text === label);
+            verify(!!button && button.visible);
+            mouseClick(button);
+            tryCompare(button, "checked", true);
+        }
+
+        function test_lyricAlignment() {
+            const group = control(settings, "lyricAlignment");
+            compare(group.currentIndex, 0);
+            compare(view.itemAtIndex(0).children[0].horizontalAlignment, Text.AlignLeft);
+            PluginService.saved = {lyricAlignment: "invalid", translateLyrics: true};
+            compare(group.currentIndex, 0);
+            compare(view.itemAtIndex(0).children[0].horizontalAlignment, Text.AlignLeft);
+            loadTimedLyrics([{t: 0, x: "First"}, {t: 12, x: "First"}]);
+            expectRequest("First").finish('[[["第一句"]]]');
+            verify(waitForPolish(popup.Window.window));
+            for (const [label, value, alignment] of [
+                ["居中", "center", Text.AlignHCenter],
+                ["右对齐", "right", Text.AlignRight],
+                ["左对齐", "left", Text.AlignLeft]
+            ]) {
+                selectChoice(settings, "lyricAlignment", label);
+                compare(PluginService.saved.lyricAlignment, value);
+                for (const row of [view.itemAtIndex(0), view.itemAtIndex(1)]) {
+                    checkPopupLine(row, "第一句", "First");
+                    for (const text of row.children)
+                        compare(text.effectiveHorizontalAlignment, alignment);
+                }
+                compare(horizontalLabel.horizontalAlignment, Text.AlignLeft);
+                compare(verticalLabel.horizontalAlignment, Text.AlignHCenter);
+                verify(waitForPolish(popup.Window.window));
+                mouseClick(view.itemAtIndex(1).children[1]);
+                compare(player.position, 12);
+                mouseClick(view.itemAtIndex(1).children[0]);
+                compare(player.position, 12);
+                mouseClick(view.itemAtIndex(0));
+                compare(player.position, 0.1);
+            }
+            compare(ProcessLog.starts, 1);
+            LyricsService.controller = {synced: false, plainLines: ["纯文本"]};
+            selectChoice(settings, "lyricAlignment", "右对齐");
+            verify(waitForPolish(popup.Window.window));
+            compare(view.itemAtIndex(0).children[0].horizontalAlignment, Text.AlignRight);
+            verify(!view.itemAtIndex(0).highlighted);
+        }
+
+        function checkLineStyle(index, style, active) {
+            const row = view.itemAtIndex(index);
+            verify(!!row);
+            compare(row.highlighted, active);
+            const label = row.children[0];
+            compare(label.font.pixelSize, style.size);
+            compare(label.font.family, style.family);
+            compare(label.font.weight, active ? Font.DemiBold : Font.Normal);
+            compare(label.color, Qt.color(style.color));
+        }
+
+        function test_lyricStylePlayback() {
+            player.isPlaying = false;
+            const fonts = Qt.fontFamilies();
+            const past = {size: 12, color: "#987654", family: fonts[0]};
+            const current = {size: 27, color: "#abcdef", family: fonts[1]};
+            const next = {size: 19, color: "#123456", family: fonts[2]};
+            const originalBarFont = horizontalLabel.font.family;
+            PluginService.saved = {playedLyricStyle: past, currentLyricStyle: current, upcomingLyricStyle: next};
+            const controller = loadTimedLyrics([{t: 5, x: "重复"}, {t: 15, x: "重复"}, {t: 45, x: "重复"}]);
+            compare(controller.activeIndex, -1);
+            for (let i = 0; i < 3; ++i)
+                checkLineStyle(i, next, false);
+            verify(controller.seekToLine(1));
+            checkLineStyle(0, past, false);
+            checkLineStyle(1, current, true);
+            checkLineStyle(2, next, false);
+            verify(!player.isPlaying);
+            verify(controller.seekToLine(2));
+            checkLineStyle(1, past, false);
+            checkLineStyle(2, current, true);
+            verify(controller.seekToLine(0));
+            checkLineStyle(0, current, true);
+            checkLineStyle(1, next, false);
+            for (const label of [horizontalLabel, verticalLabel]) {
+                compare(label.font.pixelSize, Theme.barTextSize());
+                compare(label.font.family, originalBarFont);
+                compare(label.color, Theme.widgetTextColor);
+            }
+            LyricsService.controller = {synced: false, activeIndex: 1, plainLines: ["第一句", "第二句"]};
+            tryCompare(view, "count", 2);
+            verify(waitForPolish(popup.Window.window));
+            checkLineStyle(0, next, false);
+            checkLineStyle(1, next, false);
+        }
+
+        function test_lyricStyleFallback() {
+            const defaultFamily = view.itemAtIndex(0).children[0].font.family;
+            PluginService.writes = 0;
+            PluginService.saved = {
+                playedLyricStyle: false,
+                currentLyricStyle: {size: 0, color: "invalid", family: "Missing font 123456"},
+                upcomingLyricStyle: {size: 500, color: {}, family: 100}
+            };
+            LyricsService.controller = {synced: true, activeIndex: 1, lines: [{x: "甲"}, {x: "乙"}, {x: "丙"}]};
+            tryCompare(view, "count", 3);
+            verify(waitForPolish(popup.Window.window));
+            const oldSize = Theme.fontSizeLarge;
+            const oldColor = Theme.primary;
+            try {
+                Theme.fontSizeLarge = 21;
+                Theme.primary = "#012345";
+                checkLineStyle(1, {size: 21, color: "#012345", family: defaultFamily}, true);
+                for (const i of [0, 2])
+                    checkLineStyle(i, {size: Theme.fontSizeMedium, color: Theme.surfaceText.toString(), family: defaultFamily}, false);
+                compare(PluginService.writes, 0);
+            } finally {
+                Theme.fontSizeLarge = oldSize;
+                Theme.primary = oldColor;
+            }
+        }
+
+        function test_lyricPreviewMatchesPopup() {
+            // The settings page can load in a different QML context from the widget.
+            const editor = findChild(settings, "lyricStyleEditor");
+            const group = findChild(editor, "lyricStates");
+            const preview = findChild(editor, "lyricPreview");
+            LyricsService.controller = {synced: true, activeIndex: 1, lines: [{x: "甲"}, {x: "乙"}, {x: "丙"}]};
+            tryCompare(view, "count", 3);
+            verify(waitForPolish(popup.Window.window));
+            PluginService.writes = 0;
+            try {
+                for (const style of [{}, {size: 9, color: "invalid", family: "Missing font 123456"},
+                                     {size: 10, color: "#2288ff", family: Qt.fontFamilies()[0]},
+                                     {size: 48, color: "#cc77ffaa"}, {size: 49, family: {}}]) {
+                    PluginService.saved = {playedLyricStyle: style, currentLyricStyle: style, upcomingLyricStyle: style};
+                    for (let i = 0; i < 3; ++i) {
+                        group.selectItem(i);
+                        const label = view.itemAtIndex(i).children[0];
+                        compare(preview.font.pixelSize, label.font.pixelSize);
+                        compare(preview.font.family, label.font.family);
+                        compare(preview.font.weight, label.font.weight);
+                        compare(preview.color, label.color);
+                    }
+                }
+                compare(PluginService.writes, 0);
+            } finally {
+                group.selectItem(1);
+            }
+        }
+
+        function test_lyricStyleTranslatedLayout() {
+            player.isPlaying = false;
+            popup.width = 290;
+            const controller = loadTimedLyrics(Array.from({length: 60}, (_, i) => ({t: i * 2, x: "Example"})));
+            verify(controller.seekToLine(30));
+            tryVerify(() => centered(30));
+            PluginService.saved = {translateLyrics: true};
+            expectRequest("Example").finish('[[["测试歌词文本"]]]');
+            tryVerify(() => centered(30) && view.itemAtIndex(30).children[1].visible);
+            const row = view.itemAtIndex(30);
+            const before = row.height;
+            const style = {size: 48, color: "#ccff2211", family: Qt.fontFamilies()[0]};
+            PluginService.savePluginData(widget.pluginId, "currentLyricStyle", style);
+            tryVerify(() => row.height > before && centered(30));
+            checkLineStyle(30, style, true);
+            checkPopupLine(row, "测试歌词文本", "Example");
+            compare(row.children[1].font.family, style.family);
+            compare(row.children[1].color, row.children[0].color);
+            PluginService.savePluginData(widget.pluginId, "playedLyricStyle", {size: 10});
+            verify(controller.seekToLine(31));
+            tryVerify(() => centered(31));
+            const previous = view.itemAtIndex(30);
+            checkPopupLine(previous, "测试歌词文本", "Example");
+            compare(previous.children[0].font.pixelSize, 10);
+            compare(previous.children[1].color, Theme.surfaceVariantText);
+            compare(ProcessLog.starts, 1);
+        }
+
+        function inputColor(field, text) {
+            field.forceActiveFocus();
+            field.selectAll();
+            keyClick(Qt.Key_Backspace);
+            field.insertText(text);
+            keyClick(Qt.Key_Return);
+        }
+
+        function test_lyricStyleEditor() {
+            widget.parentScreen = {height: 900, y: 0};
+            PluginService.writes = 0;
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const dialog = PopoutManager.current;
+            const page = dialogContents(dialog).page;
+            const editor = findChild(page, "lyricStyleEditor");
+            const group = findChild(editor, "lyricStates");
+            const slider = findChild(editor, "lyricSize");
+            const family = findChild(editor, "lyricFamily");
+            const color = findChild(editor, "lyricColor");
+            const preview = findChild(editor, "lyricPreview");
+            const reset = findChild(editor, "resetLyricStyle");
+            const picker = PopoutService.colorPickerModal;
+            const fullPage = findChild(settings, "lyricStyleEditor");
+            const pick = findChild(editor, "pickLyricColor");
+            mouseClick(editor, 30, 20);
+            verify(waitForPolish(popup.Window.window));
+            // Wait for the section's animated clip to reveal its last control.
+            tryVerify(() => editor.expanded && pick.visible && pick.height > 0
+                && pick.mapToItem(editor, 0, pick.height).y > slider.height + preview.height
+                && pick.mapToItem(editor, 0, pick.height).y <= editor.height);
+            verify(waitForPolish(popup.Window.window));
+            compare(group.currentIndex, 1);
+            compare(editor.settingKey, "currentLyricStyle");
+            compare(family.transientSurfaceTracker, dialog.transientSurfaceTracker);
+            compare(slider.value, Theme.fontSizeLarge);
+            compare(family.currentValue, "跟随主题");
+            compare(color.text, Theme.primary.toString());
+            verify(!reset.enabled);
+            compare(PluginService.writes, 0);
+
+            slider.forceActiveFocus();
+            keyClick(Qt.Key_Right);
+            const size = Theme.fontSizeLarge + 1;
+            compare(PluginService.saved.currentLyricStyle.size, size);
+            const font = family.options.find(name => Qt.fontFamilies().includes(name) && name !== preview.font.family);
+            verify(!!font);
+            family.commitOption(font);
+            inputColor(color, "#AAbbCC");
+            const current = {size, color: "#aabbcc", family: font};
+            compare(PluginService.saved.currentLyricStyle, current);
+            compare(PluginService.writes, 3);
+            checkLineStyle(0, current, true);
+            compare(preview.font.pixelSize, size);
+            compare(preview.font.family, font);
+            compare(preview.color, Qt.color("#aabbcc"));
+            compare(fullPage.preview.size, size);
+            compare(fullPage.preview.family, font);
+            compare(fullPage.preview.color, preview.color);
+            inputColor(color, "#BAD");
+            compare(color.text, "#aabbcc");
+            compare(PluginService.writes, 3);
+
+            group.requestFocus();
+            keyClick(Qt.Key_Left);
+            compare(editor.settingKey, "playedLyricStyle");
+            compare(slider.value, Theme.fontSizeMedium);
+            compare(color.text, Theme.surfaceText.toString());
+            compare(family.currentValue, "跟随主题");
+            compare(PluginService.writes, 3);
+            mouseClick(pick);
+            verify(picker.opened, "picker " + pick.mapToItem(editor, 0, pick.height).y + " in section " + editor.height);
+            compare(picker.selectedColor, Theme.surfaceText);
+            group.requestFocus();
+            keyClick(Qt.Key_Left);
+            compare(editor.settingKey, "upcomingLyricStyle");
+            picker.choose(Qt.color("#654321"));
+            compare(PluginService.saved.playedLyricStyle, {color: "#654321"});
+            compare(PluginService.writes, 4);
+            compare(color.text, Theme.surfaceText.toString());
+            slider.forceActiveFocus();
+            keyClick(Qt.Key_End);
+            compare(PluginService.saved.upcomingLyricStyle, {size: 48});
+            compare(PluginService.writes, 5);
+            group.requestFocus();
+            keyClick(Qt.Key_Left);
+            compare(slider.value, size);
+            compare(family.currentValue, font);
+            compare(color.text, "#aabbcc");
+            verify(reset.enabled);
+            mouseClick(reset);
+            compare(PluginService.saved.currentLyricStyle, {});
+            compare(fullPage.preview.size, Theme.fontSizeLarge);
+            compare(slider.value, Theme.fontSizeLarge);
+            compare(family.currentValue, "跟随主题");
+            compare(color.text, Theme.primary.toString());
+            compare(PluginService.saved.playedLyricStyle, {color: "#654321"});
+            compare(PluginService.saved.upcomingLyricStyle, {size: 48});
+            rightClickWidget();
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const reopened = findChild(dialogContents(dialog).page, "lyricStyleEditor");
+            reopened.toggle();
+            tryVerify(() => findChild(reopened, "lyricStates").visible);
+            findChild(reopened, "lyricStates").requestFocus();
+            keyClick(Qt.Key_Right);
+            compare(findChild(reopened, "lyricSize").value, 48);
+            compare(PluginService.writes, 6);
+        }
+
+        function test_lyricColorAfterDismiss() {
+            // Opening a separate picker can dismiss the bar popout.
+            widget.parentScreen = {height: 480, y: 0};
+            PluginService.saved = {currentLyricStyle: {size: 22}};
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const dialog = PopoutManager.current;
+            const {page, scroll} = dialogContents(dialog);
+            const editor = findChild(page, "lyricStyleEditor");
+            const pick = findChild(editor, "pickLyricColor");
+            editor.toggle();
+            verify(waitForPolish(popup.Window.window));
+            tryVerify(() => pick.visible && pick.mapToItem(scroll, 0, pick.height).y > scroll.height
+                && pick.mapToItem(editor, 0, pick.height).y <= editor.height);
+            page.ensureItemVisible(pick);
+            verify(pick.mapToItem(scroll, 0, pick.height).y <= scroll.height);
+            mouseClick(pick);
+            const picker = PopoutService.colorPickerModal;
+            verify(picker.opened);
+            dialog.close();
+            tryVerify(() => !dialog.item);
+            wait(0); // Process the Loader's deferred deletion of the settings page.
+            PluginService.savePluginData(widget.pluginId, "currentLyricStyle", {size: 26});
+            picker.choose(Qt.color("#0099ee"));
+            compare(PluginService.saved.currentLyricStyle, {size: 26, color: "#0099ee"});
+        }
+
+        function test_lyricStyleSwitchWithFocus() {
+            const editor = findChild(settings, "lyricStyleEditor");
+            const group = findChild(editor, "lyricStates");
+            const color = findChild(editor, "lyricColor");
+            const family = findChild(editor, "lyricFamily");
+            const font = Qt.fontFamilies()[0];
+            PluginService.saved = {currentLyricStyle: {family: font}};
+            PluginService.writes = 0;
+            editor.expanded = true;
+            try {
+                verify(waitForPolish(popup.Window.window));
+                tryVerify(() => color.visible && editor.height > color.mapToItem(editor, 0, color.height).y
+                    && color.mapToItem(editor, 0, 0).y > group.height + color.height);
+                family.commitOption("跟随主题");
+                compare(PluginService.saved.currentLyricStyle, {});
+                compare(PluginService.writes, 1);
+                mouseClick(color);
+                verify(color.inputFocused);
+                color.selectAll();
+                keyClick(Qt.Key_Backspace);
+                color.insertText("#8945ac");
+                mouseClick(Array.from(group.children).find(child => child.text === "已播放"));
+                compare(editor.settingKey, "playedLyricStyle");
+                compare(PluginService.saved.currentLyricStyle, {color: "#8945ac"});
+                compare(color.text, Theme.surfaceText.toString());
+                compare(PluginService.writes, 2);
+            } finally {
+                group.selectItem(1);
+                editor.expanded = false;
+                tryVerify(() => !color.visible);
+            }
+        }
+
+        function test_rightClickSettings_data() {
+            return [{tag: "horizontal", position: 0, height: 1080}, {tag: "vertical", position: 2, height: 480}];
+        }
+
+        function rightClickWidget() {
+            mouseClick(widget, widget.width / 2, widget.height / 2, Qt.RightButton);
+        }
+
+        function test_rightClickSettings(data) {
+            PluginService.saved = {lyricAlignment: "right", showIcon: false, maxTextWidth: 410, maxCharacters: 80};
+            widget.axis = {isVertical: data.position === 2, edge: data.position === 2 ? "left" : "top"};
+            widget.barConfig = {position: data.position};
+            widget.parentScreen = {height: data.height, y: 0};
+            verify(waitForPolish(popup.Window.window));
+            const anchor = widget.pillAnchor();
+            mouseClick(widget);
+            const lyricsDialog = PopoutManager.current;
+            verify(lyricsDialog.shouldBeVisible && widget.interactionActive);
+            PluginService.writes = 0;
+            rightClickWidget();
+            const dialog = PopoutManager.current;
+            verify(!!dialog && dialog.shouldBeVisible);
+            verify(!lyricsDialog.shouldBeVisible);
+            compare(dialog.pluginId, widget.pluginId);
+            compare(dialog.trigger.position, data.position);
+            compare(dialog.trigger.section, anchor.section);
+            compare(dialog.trigger.x, anchor.trigger.x);
+            compare(dialog.trigger.y, anchor.trigger.y);
+            compare(dialog.trigger.width, anchor.trigger.width);
+            compare(dialog.trigger.source, widget);
+            verify(waitForPolish(popup.Window.window));
+            const {panel, scroll, page} = dialogContents(dialog);
+            compare(panel.headerText, "歌词设置");
+            verify(!!page && page.compact);
+            compare(control(page, "lyricAlignment").currentIndex, 2);
+            compare(control(page, "maxTextWidth").value, 410);
+            compare(control(page, "maxCharacters").value, 80);
+            compare(control(page, "showIcon").value, false);
+            compare(PluginService.writes, 0);
+            selectChoice(page, "lyricAlignment", "居中");
+            compare(control(settings, "lyricAlignment").currentIndex, 1);
+            compare(view.itemAtIndex(0).children[0].horizontalAlignment, Text.AlignHCenter);
+            mouseClick(control(page, "showIcon"), 12, 12);
+            tryCompare(widget, "showIcon", true);
+            verify(scroll.clip && scroll.height > 0 && dialog.popupHeight < data.height);
+            if (data.height === 480) {
+                verify(scroll.contentHeight > scroll.height);
+                mouseWheel(scroll, scroll.width / 2, scroll.height - 15, 0, -120);
+                tryVerify(() => scroll.contentY > 0);
+                mouseWheel(scroll, scroll.width / 2, scroll.height - 15, 0, -1200);
+                tryVerify(() => scroll.atYEnd);
+                const last = control(page, "maxTextWidth");
+                verify(last.mapToItem(scroll, 0, 0).y >= 0);
+                verify(last.mapToItem(scroll, 0, last.height).y <= scroll.height + 1);
+            }
+            mouseClick(panel.children[0].children[1].item);
+            tryCompare(dialog, "shouldBeVisible", false);
+            rightClickWidget();
+            verify(dialog.shouldBeVisible);
+            verify(waitForPolish(popup.Window.window));
+            compare(control(dialogContents(dialog).page, "lyricAlignment").currentIndex, 1);
+            rightClickWidget();
+            verify(!dialog.shouldBeVisible);
+            mouseClick(widget);
+            verify(lyricsDialog.shouldBeVisible);
+            mouseClick(widget);
+            verify(!lyricsDialog.shouldBeVisible);
+            compare(PluginService.saved.lyricAlignment, "center");
+            compare(PluginService.writes, 2);
+            compare(ProcessLog.starts, 0);
+        }
+
+        function test_settingsKeyboardAndDismiss() {
+            widget.parentScreen = {height: 720, y: 0};
+            LyricsService.controller = {synced: false, plainLines: ["Test"]};
+            PluginService.saved = {translateLyrics: "false"};
+            PluginService.writes = 0;
+            widget.toggleWithMode("settings");
+            const dialog = PopoutManager.current;
+            verify(waitForPolish(popup.Window.window));
+            const page = dialogContents(dialog).page;
+            const group = control(page, "lyricAlignment");
+            compare(group.currentIndex, 0);
+            compare(control(page, "translateLyrics").value, false);
+            compare(PluginService.writes, 0);
+            group.requestFocus();
+            keyClick(Qt.Key_Right);
+            tryCompare(group, "currentIndex", 1);
+            compare(widget.lyricAlignment, Text.AlignHCenter);
+            compare(PluginService.writes, 1);
+            keyClick(Qt.Key_Escape);
+            tryCompare(dialog, "shouldBeVisible", false);
+            rightClickWidget();
+            verify(dialog.shouldBeVisible);
+            dialog.backgroundClicked();
+            verify(!dialog.shouldBeVisible);
+            rightClickWidget();
+            mouseClick(widget);
+            verify(widget.interactionActive && !dialog.shouldBeVisible);
+            widget.toggleWithMode("all");
+            verify(!widget.interactionActive);
+            compare(PluginService.saved.translateLyrics, "false");
+            compare(ProcessLog.starts, 0);
+        }
+
+        function test_visualizerInheritedPreference() {
+            // An upgraded configuration can have a DMS preference and no plugin-specific key.
+            PluginService.saved = {showIcon: false};
+            PluginService.writes = 0;
+            SettingsData.audioVisualizerEnabled = true;
+            tryCompare(AudioService, "monitors", 1);
+            const mainToggle = control(settings, "showVisualizer");
+            compare(mainToggle.value, true);
+            verify(horizontalWaveform.item && verticalWaveform.item);
+            widget.parentScreen = {height: 900, y: 0};
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const {page, loader} = dialogContents(PopoutManager.current);
+            verify(loader.source.toString().endsWith("LyricsStatusSettings.qml?revision=2"));
+            const toggle = control(page, "showVisualizer");
+            compare(toggle.value, true);
+            compare(PluginService.writes, 0);
+            mouseClick(toggle, 12, 12);
+            tryCompare(AudioService, "monitors", 0);
+            compare(PluginService.saved.showVisualizer, false);
+            compare(mainToggle.value, false);
+            SettingsData.audioVisualizerEnabled = false;
+            SettingsData.audioVisualizerEnabled = true;
+            verify(!widget.showVisualizer && !toggle.value && !mainToggle.value);
+            mouseClick(mainToggle, 12, 12);
+            tryCompare(AudioService, "monitors", 1);
+            SettingsData.audioVisualizerEnabled = false;
+            verify(widget.showVisualizer && toggle.value && mainToggle.value);
+            compare(PluginService.saved.showVisualizer, true);
+            compare(PluginService.writes, 2);
+        }
+
+        function test_visualizerSettings() {
+            widget.parentScreen = {height: 900, y: 0};
+            PluginService.saved = {showVisualizer: "false", visualizerPosition: "invalid", lyricAlignment: "right"};
+            PluginService.writes = 0;
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const dialog = PopoutManager.current;
+            const page = dialogContents(dialog).page;
+            const toggle = control(page, "showVisualizer");
+            const group = control(page, "visualizerPosition");
+            compare(toggle.value, false);
+            verify(!group.visible && !widget.showVisualizer);
+            compare(PluginService.writes, 0);
+            mouseClick(toggle, 12, 12);
+            tryCompare(group, "visible", true);
+            verify(waitForPolish(popup.Window.window));
+            compare(group.currentIndex, 0);
+            compare(widget.visualizerPosition, "left");
+            compare(control(settings, "showVisualizer").value, true);
+            selectChoice(page, "visualizerPosition", "右侧");
+            compare(control(settings, "visualizerPosition").currentIndex, 1);
+            compare(widget.visualizerPosition, "right");
+            selectChoice(settings, "visualizerPosition", "背景");
+            compare(group.currentIndex, 2);
+            compare(PluginService.saved.visualizerPosition, "background");
+            compare(widget.lyricAlignment, Text.AlignRight);
+            mouseClick(toggle, 12, 12);
+            tryCompare(group, "visible", false);
+            tryCompare(AudioService, "monitors", 0);
+            rightClickWidget();
+            mouseClick(control(settings, "showVisualizer"), 12, 12);
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const reopened = control(dialogContents(dialog).page, "visualizerPosition");
+            verify(reopened.visible);
+            compare(reopened.currentIndex, 2);
+            reopened.requestFocus();
+            keyClick(Qt.Key_Right);
+            tryCompare(widget, "visualizerPosition", "left");
+            compare(PluginService.writes, 6);
+            compare(ProcessLog.starts, 0);
+        }
+
+        function test_visualizerLayout_data() {
+            return [{tag: "short", icon: true, text: "测试"}, {tag: "elided", icon: false, text: "长句测试".repeat(12)}];
+        }
+
+        function test_visualizerLayout(data) {
+            LyricsService.controller = {synced: false, plainLines: [data.text]};
+            PluginService.saved = {showIcon: data.icon, maxTextWidth: 96};
+            verify(waitForPolish(popup.Window.window));
+            const width = horizontal.implicitWidth;
+            const height = vertical.implicitHeight;
+            const textWidth = horizontalLabel.width;
+            const textHeight = verticalLabel.height;
+            const popupHeight = popup.height;
+            verify(!horizontalWaveform.item && !verticalWaveform.item);
+            if (!data.icon)
+                compare(textWidth, 96);
+            for (const mode of ["left", "right", "background"]) {
+                PluginService.saved = {showIcon: data.icon, maxTextWidth: 96, showVisualizer: true, visualizerPosition: mode};
+                verify(waitForPolish(popup.Window.window));
+                verify(!!horizontalWaveform.item && !!verticalWaveform.item);
+                compare(AudioService.monitors, 1);
+                compare(horizontalLabel.text, data.text);
+                compare(verticalLabel.text, data.text);
+                compare(horizontalLabel.width, textWidth);
+                compare(verticalLabel.height, textHeight);
+                compare(popup.height, popupHeight);
+                verify(verticalWaveform.width <= widget.widgetThickness);
+                verify(horizontalWaveform.height <= widget.widgetThickness);
+                if (mode === "background") {
+                    compare(horizontal.implicitWidth, width);
+                    compare(vertical.implicitHeight, height);
+                    compare(horizontalWaveform.width, textWidth);
+                    compare(verticalWaveform.height, textHeight);
+                    for (const loader of [horizontalWaveform, verticalWaveform]) {
+                        verify(loader.z < 0);
+                        verify(loader.item.opacity > 0 && loader.item.opacity < 0.3);
+                    }
+                } else {
+                    compare(horizontal.implicitWidth, width + horizontalWaveform.width + Theme.spacingXS);
+                    compare(vertical.implicitHeight, height + verticalWaveform.height + Theme.spacingXXS);
+                    if (mode === "left") {
+                        verify(horizontalWaveform.x + horizontalWaveform.width < horizontalLabel.x);
+                        verify(verticalWaveform.y + verticalWaveform.height < verticalLabel.y);
+                    } else {
+                        verify(horizontalWaveform.x > textWidth);
+                        verify(verticalWaveform.y > textHeight);
+                    }
+                }
+            }
+            PluginService.saved = {showIcon: data.icon, maxTextWidth: 96, showVisualizer: false};
+            verify(waitForPolish(popup.Window.window));
+            compare(horizontal.implicitWidth, width);
+            compare(vertical.implicitHeight, height);
+            verify(!horizontalWaveform.item && !verticalWaveform.item);
+        }
+
+        function test_visualizerPillActions_data() {
+            return [
+                {tag: "horizontal-left", vertical: false, mode: "left"},
+                {tag: "horizontal-right", vertical: false, mode: "right"},
+                {tag: "horizontal-background", vertical: false, mode: "background"},
+                {tag: "vertical-top", vertical: true, mode: "left"},
+                {tag: "vertical-bottom", vertical: true, mode: "right"},
+                {tag: "vertical-background", vertical: true, mode: "background"}
+            ];
+        }
+
+        function test_visualizerPillActions(data) {
+            widget.axis = {isVertical: data.vertical, edge: data.vertical ? "left" : "top"};
+            widget.barConfig = {position: data.vertical ? 2 : 0};
+            widget.parentScreen = {height: 900, y: 0};
+            PluginService.saved = {showIcon: false, showVisualizer: true, visualizerPosition: data.mode};
+            verify(waitForPolish(popup.Window.window));
+            const pill = Array.from(widget.children).find(child => child.visible && child.contentItem && child.isVerticalOrientation !== undefined);
+            const waveform = pill.contentItem.children[0].children[1].children[1].item;
+            verify(!!waveform && waveform.visible);
+            const center = waveform.mapToItem(widget, waveform.width / 2, waveform.height / 2);
+            verify(center.x > 0 && center.x < widget.width && center.y > 0 && center.y < widget.height);
+            mouseClick(waveform);
+            verify(widget.interactionActive);
+            mouseClick(waveform, waveform.width / 2, waveform.height / 2, Qt.RightButton);
+            verify(!widget.interactionActive);
+            verify(waitForPolish(popup.Window.window));
+            const page = dialogContents(PopoutManager.current).page;
+            compare(control(page, "showVisualizer").value, true);
+            compare(control(page, "visualizerPosition").currentIndex, ["left", "right", "background"].indexOf(data.mode));
+            compare(player.position, 0);
+            compare(AudioService.monitors, 1);
+        }
+
+        function test_visualizerWaveform() {
+            Theme.reduceMotion = true;
+            LyricsService.controller = {synced: false, plainLines: ["波形测试".repeat(10)]};
+            PluginService.saved = {showVisualizer: true};
+            verify(waitForPolish(popup.Window.window));
+            const waveform = horizontalWaveform.item;
+            const bars = () => Array.from(waveform.children).filter(item => item.index !== undefined);
+            compare(bars().length, 6);
+            const width = horizontal.implicitWidth;
+            const side = bars();
+            verify(side.every(bar => bar.height === 2));
+            // A transient shorter than the sample interval should still appear once.
+            AudioService.output.level = 1.5;
+            AudioService.output.level = 0.25;
+            tryCompare(side[5], "height", waveform.height);
+            tryCompare(side[4], "height", waveform.height);
+            compare(side[5].height, Math.round(waveform.height / 2));
+            compare(horizontal.implicitWidth, width);
+            PluginService.saved = {showVisualizer: true, visualizerPosition: "background"};
+            verify(waitForPolish(popup.Window.window));
+            const background = bars();
+            verify(background.length > 6 && background.length <= 48);
+            compare(background[0].height, 0);
+            compare(background[background.length - 1].height, Math.round(waveform.height / 2));
+            AudioService.sink = headphones;
+            verify(background.every(bar => bar.height === 0));
+            Theme.reduceMotion = false;
+            headphones.level = 1;
+            tryCompare(background[background.length - 1], "height", waveform.height);
+            headphones.level = 0;
+            tryCompare(background[background.length - 1], "height", 0);
+        }
+
+        function test_visualizerSubscription() {
+            const width = horizontal.implicitWidth;
+            AudioService.sink = null;
+            PluginService.saved = {showVisualizer: true};
+            compare(AudioService.monitors, 0);
+            verify(!horizontalWaveform.item);
+            compare(horizontal.implicitWidth, width);
+            AudioService.sink = AudioService.output;
+            tryVerify(() => horizontal.implicitWidth > width);
+            compare(AudioService.monitors, 1);
+            AudioService.pipewireReady = false;
+            tryCompare(AudioService, "monitors", 0);
+            AudioService.pipewireReady = true;
+            tryCompare(AudioService, "monitors", 1);
+            player.isPlaying = false;
+            tryCompare(AudioService, "monitors", 0);
+            tryCompare(horizontal, "implicitWidth", width);
+            player.isPlaying = true;
+            tryCompare(AudioService, "monitors", 1);
+            widget.axis = {isVertical: true, edge: "left"};
+            widget.surfaceContext = {live: false};
+            tryCompare(AudioService, "monitors", 0);
+            widget.surfaceContext = {live: true};
+            tryCompare(AudioService, "monitors", 1);
+            widget.visible = false;
+            tryCompare(AudioService, "monitors", 0);
+            widget.visible = true;
+            tryCompare(AudioService, "monitors", 1);
+            MprisController.activePlayer = null;
+            tryCompare(AudioService, "monitors", 0);
+            verify(!horizontalWaveform.item && !verticalWaveform.item);
+            MprisController.activePlayer = player;
+            tryCompare(AudioService, "monitors", 1);
+            PluginService.saved = {showVisualizer: true, showFallbackTitle: false};
+            LyricsService.controller = {synced: false, plainLines: []};
+            tryCompare(AudioService, "monitors", 0);
+            compare(ProcessLog.starts, 0);
+        }
+
         function test_translationToggle() {
-            const toggle = Array.from(settings.children).find(child => child.settingKey === "translateLyrics");
+            const toggle = control(settings, "translateLyrics");
             verify(!!toggle);
             tryCompare(toggle, "isInitialized", true);
             compare(toggle.value, false);
@@ -222,12 +1059,12 @@ Item {
             tryCompare(widget, "translateLyrics", true);
             const first = expectRequest("Hello world");
             compare(widget.displayText, "Hello world");
-            checkPopupLine(body.children[0], "Hello world");
+            checkPopupLine(view.itemAtIndex(0), "Hello world");
             first.finish('[[["你好，","Hello"],["世界","world"]],null,"en"]');
             compare(widget.displayText, "你好，世界");
-            compare(horizontal.item.children[0].children[1].text, "你好，世界");
-            compare(vertical.item.children[0].children[1].text, "你好，世界");
-            checkPopupLine(body.children[0], "你好，世界", "Hello world");
+            compare(horizontalLabel.text, "你好，世界");
+            compare(verticalLabel.text, "你好，世界");
+            verify(view.itemAtIndex(0).highlighted);
             checkPopupLine(view.itemAtIndex(0), "你好，世界", "Hello world");
             checkPopupLine(view.itemAtIndex(1), "你好");
             expectRequest("こんにちは").finish('[[["您好"]]]');
@@ -236,7 +1073,6 @@ Item {
             mouseClick(toggle, 12, 12);
             tryCompare(widget, "translateLyrics", false);
             compare(widget.displayText, "Hello world");
-            checkPopupLine(body.children[0], "Hello world");
             checkPopupLine(view.itemAtIndex(0), "Hello world");
         }
 
@@ -245,17 +1081,17 @@ Item {
             const controller = loadTimedLyrics([{t: 0, x: "First"}, {t: 12, x: "Second"}]);
             popup.active = false;
             try {
-                settings.saved = {translateLyrics: true};
+                PluginService.saved = {translateLyrics: true};
                 expectRequest("First").finish('[[["第一句"]]]');
                 expectRequest("Second").finish('[[["第二句"]]]');
                 controller.activeIndex = 1;
-                compare(horizontal.item.children[0].children[1].text, "第二句");
-                compare(vertical.item.children[0].children[1].text, "第二句");
+                compare(horizontalLabel.text, "第二句");
+                compare(verticalLabel.text, "第二句");
             } finally {
                 popup.active = true;
             }
             verify(waitForPolish(popup.Window.window));
-            checkPopupLine(body.children[0], "第二句", "Second");
+            verify(view.itemAtIndex(1).highlighted);
             checkPopupLine(view.itemAtIndex(0), "第一句", "First");
             checkPopupLine(view.itemAtIndex(1), "第二句", "Second");
             compare(ProcessLog.starts, 2);
@@ -266,7 +1102,7 @@ Item {
                 {t: 1, x: "First"}, {t: 12, x: "Repeated"}, {t: 23, x: "Last"}, {t: 34, x: "Repeated"}
             ]);
             controller.activeIndex = 1;
-            settings.saved = {translateLyrics: true};
+            PluginService.saved = {translateLyrics: true};
             const first = expectRequest("Repeated");
             mouseClick(view.itemAtIndex(2));
             compare(controller.activeIndex, 2);
@@ -275,27 +1111,26 @@ Item {
             checkPopupLine(view.itemAtIndex(3), "重复", "Repeated");
             expectRequest("Last").finish('[[["末行"]]]');
             compare(widget.displayText, "末行");
-            checkPopupLine(body.children[0], "末行", "Last");
+            checkPopupLine(view.itemAtIndex(2), "末行", "Last");
             expectRequest("First").finish('[[["首行"]]]');
             compare(ProcessLog.starts, 3);
             verify(waitForPolish(popup.Window.window));
             mouseClick(view.itemAtIndex(3).children[1]);
             compare(player.position, 34);
             compare(widget.displayText, "重复");
-            checkPopupLine(body.children[0], "重复", "Repeated");
+            checkPopupLine(view.itemAtIndex(3), "重复", "Repeated");
             mouseClick(view.itemAtIndex(1).children[0]);
             compare(player.position, 12);
             player.position = 14;
-            mouseClick(body.children[0].children[1]);
+            mouseClick(view.itemAtIndex(1).children[1]);
             compare(player.position, 12);
         }
 
         function test_translationPlainAndFailures() {
             LyricsService.controller = {synced: false, plainLines: ["", "  A & B + 1  ", "Bad", "Offline", "Next", "Unchanged"]};
-            settings.saved = {translateLyrics: true};
+            PluginService.saved = {translateLyrics: true};
             expectRequest("A & B + 1").finish('[[["甲和乙加一"]]]');
             compare(widget.displayText, "甲和乙加一");
-            checkPopupLine(body.children[0], "甲和乙加一", "A & B + 1");
             expectRequest("Bad").finish('[[[{"invalid":true}]]]');
             expectRequest("Offline").finish('[[["忽略"]]]', 28);
             expectRequest("Next").finish('[[["下一行"]]]');
@@ -316,11 +1151,11 @@ Item {
             const original = "This is a long test sentence that needs several lines in a narrow window.";
             const translated = "这是一段很长的测试文本，在较窄的窗口里应该自动换行。";
             loadTimedLyrics(Array.from({length: 30}, (_, i) => ({t: 2 * i, x: original})));
-            settings.saved = {translateLyrics: true, maxCharacters: 12};
+            PluginService.saved = {translateLyrics: true, maxCharacters: 12};
             expectRequest(original).finish(JSON.stringify([[[translated]]]));
             compare(widget.displayText, translated.slice(0, 11) + "…");
             verify(waitForPolish(popup.Window.window));
-            for (const row of [body.children[0], view.itemAtIndex(0)]) {
+            for (const row of [view.itemAtIndex(0), view.itemAtIndex(1)]) {
                 checkPopupLine(row, translated, original);
                 const main = row.children[0];
                 const source = row.children[1];
@@ -330,8 +1165,9 @@ Item {
             }
             insideCover(column);
             insideCover(view);
-            mouseDrag(view.itemAtIndex(1).children[1], 20, 8, 0, -90, Qt.LeftButton, Qt.NoModifier, 10);
-            verify(view.contentY > view.originY);
+            const before = view.contentY;
+            mouseDrag(view.itemAtIndex(0).children[1], 20, 8, 0, -90, Qt.LeftButton, Qt.NoModifier, 10);
+            verify(view.contentY > before);
             compare(player.position, 0);
             view.cancelFlick();
             view.positionViewAtEnd();
@@ -346,7 +1182,7 @@ Item {
 
         function test_translationUnavailable() {
             LyricsService.controller = {synced: false, plainLines: ["First", "Second", "Third", "Fourth"]};
-            settings.saved = {translateLyrics: true};
+            PluginService.saved = {translateLyrics: true};
             expectRequest("First").finish("not JSON");
             expectRequest("Second").finish("", 22);
             expectRequest("Third").finish("", 22);
@@ -361,7 +1197,7 @@ Item {
         function test_translationMissingCurl() {
             ProcessLog.failToStart = true;
             LyricsService.controller = {synced: false, plainLines: ["Original", "Skipped"]};
-            settings.saved = {translateLyrics: true};
+            PluginService.saved = {translateLyrics: true};
             tryCompare(ProcessLog, "starts", 1);
             compare(widget.displayText, "Original");
             compare(widget.activeTranslation, null);
@@ -369,25 +1205,25 @@ Item {
 
         function test_translationSourceReplaced() {
             const controller = loadTimedLyrics([{t: 0, x: "Before"}, {t: 6, x: "Skipped"}]);
-            settings.saved = {translateLyrics: true};
+            PluginService.saved = {translateLyrics: true};
             const previous = expectRequest("Before");
             controller.lines = controller.prepareLines([{t: 0, x: "After"}], {});
             verify(!previous.running);
             previous.finish('[[["过期"]]]');
             expectRequest("After").finish('[[["更新"]]]');
             compare(widget.displayText, "更新");
-            checkPopupLine(body.children[0], "更新", "After");
+            checkPopupLine(view.itemAtIndex(0), "更新", "After");
             controller.plainLines = ["Plain"];
             controller.synced = false;
             expectRequest("Plain").finish('[[["纯文本"]]]');
             compare(widget.displayText, "纯文本");
-            checkPopupLine(body.children[0], "纯文本", "Plain");
+            checkPopupLine(view.itemAtIndex(0), "纯文本", "Plain");
             compare(ProcessLog.starts, 3);
         }
 
         function test_translationSwitchPlayer() {
             LyricsService.controller = {player: player, synced: false, plainLines: ["Shared", "Old"]};
-            settings.saved = {translateLyrics: true};
+            PluginService.saved = {translateLyrics: true};
             const pending = expectRequest("Shared");
             MprisController.activePlayer = secondPlayer;
             verify(!pending.running);
@@ -404,11 +1240,11 @@ Item {
 
         function test_translationPrivacy() {
             LyricsService.controller = {synced: false, plainLines: ["Local", "Ignored"]};
-            settings.saved = {translateLyrics: "false"};
+            PluginService.saved = {translateLyrics: "false"};
             wait(0);
             compare(ProcessLog.starts, 0);
             LyricsService.allowed = false;
-            settings.saved = {translateLyrics: true, onlyWhenPlaying: true};
+            PluginService.saved = {translateLyrics: true, onlyWhenPlaying: true};
             wait(0);
             compare(ProcessLog.starts, 0);
             player.isPlaying = false;
@@ -417,7 +1253,7 @@ Item {
             compare(ProcessLog.starts, 0);
             player.isPlaying = true;
             const pending = expectRequest("Local");
-            settings.saved = {translateLyrics: false};
+            PluginService.saved = {translateLyrics: false};
             verify(!pending.running);
             pending.finish('[[["过期"]]]');
             compare(widget.displayText, "Local");
@@ -440,12 +1276,22 @@ Item {
             const lines = Array.from({length: data.count}, (_, i) => ({x: ("测试文本 " + i + " ").repeat(9)}));
             LyricsService.controller = {synced: true, activeIndex: 0, lines: lines};
             tryCompare(view, "count", data.count);
+            verify(waitForPolish(popup.Window.window));
+            if (view.contentHeight > view.height) {
+                mouseWheel(view, 10, 20, 0, -240);
+                tryVerify(() => view.browsing && !view.moving);
+            }
             // Instantiate the wrapped last row before scrolling to its measured bottom.
             view.positionViewAtIndex(data.count - 1, ListView.Visible);
             tryVerify(() => !!view.itemAtIndex(data.count - 1));
             verify(waitForPolish(popup.Window.window));
             view.positionViewAtEnd();
             verify(waitForPolish(popup.Window.window));
+            // positionViewAtEnd stops at the last row; the user can also scroll into the trailing margin.
+            if (!view.atYEnd) {
+                mouseWheel(view, 40, 60, 0, -1200);
+                tryVerify(() => view.atYEnd && !view.moving);
+            }
             verify(view.clip && view.height > 0 && view.height <= 360);
             const last = view.itemAtIndex(data.count - 1);
             verify(view.atYEnd && !!last, "scroll did not reach the last row");
@@ -479,7 +1325,7 @@ Item {
             compare(widget.displayText, "非同步歌词");
             LyricsService.controller = {state: "none", synced: false, plainLines: []};
             compare(widget.displayText, player.trackTitle);
-            settings.saved = {showFallbackTitle: false};
+            PluginService.saved = {showFallbackTitle: false};
             verify(!widget.shouldDisplay);
         }
 
@@ -487,8 +1333,9 @@ Item {
             LyricsService.controller = {state: "error", synced: false, plainLines: []};
             tryCompare(view, "count", 0);
             verify(waitForPolish(popup.Window.window));
-            verify(body.children[1].visible);
-            insideCover(body.children[1]);
+            verify(emptyLabel.visible);
+            compare(emptyLabel.text, "Lyrics provider unavailable");
+            insideCover(emptyLabel);
         }
 
         function art(color) {
@@ -582,7 +1429,7 @@ Item {
             mouseClick(buttons[1]);
             verify(widget.shouldDisplay);
             compare(LyricsService.refs, 1);
-            settings.saved = {onlyWhenPlaying: true};
+            PluginService.saved = {onlyWhenPlaying: true};
             verify(!widget.shouldDisplay);
             compare(LyricsService.refs, 0);
             mouseClick(buttons[1]);
@@ -591,14 +1438,14 @@ Item {
         }
 
         function test_iconToggle() {
-            const toggle = Array.from(settings.children).find(child => child.settingKey === "showIcon");
+            const toggle = control(settings, "showIcon");
             tryCompare(toggle, "isInitialized", true);
             const widthOn = horizontal.implicitWidth;
             const heightOn = vertical.implicitHeight;
             mouseClick(toggle, 12, 12);
             tryCompare(widget, "showIcon", false);
             tryVerify(() => horizontal.implicitWidth < widthOn && vertical.implicitHeight < heightOn);
-            compare(vertical.implicitWidth, vertical.item.children[0].children[1].implicitWidth);
+            compare(vertical.implicitWidth, verticalLabel.implicitWidth);
             mouseClick(toggle, 12, 12);
             tryCompare(widget, "showIcon", true);
             tryCompare(horizontal, "implicitWidth", widthOn);

@@ -5,8 +5,9 @@ QtObject {
     property real cornerRadius: windowRadius
     property bool reduceMotion: false
     property color cardSurface: "#323232"
-    property var expressiveDurations: ({expressiveEffects: 80})
-    property var expressiveCurves: ({expressiveEffects: [0.2, 0, 0.3, 1, 1, 1]})
+    property var expressiveDurations: ({expressiveEffects: 80, expressiveFastSpatial: 80, expressiveDefaultSpatial: 80})
+    readonly property var curve: [0.2, 0, 0.3, 1, 1, 1]
+    property var expressiveCurves: ({expressiveEffects: curve, expressiveFastSpatial: curve, expressiveDefaultSpatial: curve})
     property real windowRadius: 24
     property real spacingXXS: 2
     property real spacingXS: 4
@@ -18,10 +19,19 @@ QtObject {
     property real fontSizeLarge: 16
     property real fontWeightMedium: 500
     property color surfaceText: "#eee"
+    property color error: "red"
+    property color outline: "#777"
+    property real dividerWidth: 1
     property color primary: "yellow"
     property color onPrimary: Qt.rgba(0, 0, 0, 1)
     property color surfaceVariantText: "#ddd"
     property color widgetTextColor: "#fff"
+    property color widgetIconColor: "#fff"
+    property color onSurface: "#fff"
+    property string elevationLightDirection: "autoBar"
+    property int listItemHeight: 40
+    property int focusRingOffset: 2
+    function snap(value, dpr) { return Math.round(value * dpr) / dpr; }
     function barIconSize() { return 24; }
     function barTextSize() { return 14; }
 }

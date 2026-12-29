@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import Quickshell.Io
+import Quickshell.Services.Pipewire
 import qs.Common
 import qs.Services
 import qs.Modules.Plugins
@@ -21,9 +22,45 @@ PluginComponent {
 
     readonly property bool onlyWhenPlaying: pluginData.onlyWhenPlaying ?? false
     readonly property bool showIcon: pluginData.showIcon ?? true
+    // Existing installations inherit DMS's audio preference until the user makes a local choice.
+    readonly property bool showVisualizer: (pluginData.showVisualizer ?? SettingsData.audioVisualizerEnabled) === true
+    readonly property string visualizerPosition: {
+        const position = pluginData.visualizerPosition;
+        return position === "right" || position === "background" ? position : "left";
+    }
     readonly property bool showLoading: pluginData.showLoading ?? true
     readonly property bool showFallbackTitle: pluginData.showFallbackTitle ?? true
     readonly property bool translateLyrics: pluginData.translateLyrics === true
+
+    // DMS can cache the plugin directory listing across hot reloads. Keep this
+    // inline so existing installations can load it without a shell restart.
+    component LyricStyle: QtObject {
+        property bool current: false
+        required property var overrides
+
+        readonly property bool customSize: Number.isInteger(overrides?.size)
+            && overrides.size >= 10 && overrides.size <= 48
+        readonly property bool customColor: typeof overrides?.color === "string"
+            && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(overrides.color)
+        readonly property string requestedFamily: typeof overrides?.family === "string" ? overrides.family : ""
+        readonly property string family: requestedFamily && Qt.fontFamilies().includes(requestedFamily) ? requestedFamily : ""
+        readonly property int size: customSize ? overrides.size : current ? Theme.fontSizeLarge : Theme.fontSizeMedium
+        readonly property color color: customColor ? overrides.color : current ? Theme.primary : Theme.surfaceText
+        readonly property int weight: current ? Font.DemiBold : Font.Normal
+        readonly property int secondarySize: customSize ? Math.round(size * 0.85) : current ? Theme.fontSizeMedium : Theme.fontSizeSmall
+        readonly property color secondaryColor: customColor ? color : Theme.surfaceVariantText
+    }
+
+    readonly property LyricStyle playedStyle: LyricStyle { overrides: root.pluginData.playedLyricStyle }
+    readonly property LyricStyle currentStyle: LyricStyle { current: true; overrides: root.pluginData.currentLyricStyle }
+    readonly property LyricStyle upcomingStyle: LyricStyle { overrides: root.pluginData.upcomingLyricStyle }
+    readonly property int lyricAlignment: {
+        switch (pluginData.lyricAlignment) {
+        case "center": return Text.AlignHCenter;
+        case "right": return Text.AlignRight;
+        default: return Text.AlignLeft;
+        }
+    }
     readonly property int maxCharacters: Math.max(12, Number(pluginData.maxCharacters ?? 64))
     readonly property int maxTextWidth: Math.max(80, Number(pluginData.maxTextWidth ?? 320))
 
@@ -198,10 +235,13 @@ PluginComponent {
         id: line
 
         required property int lineIndex
+        required property int activeLine
         required property string originalText
-        property bool heading: false
+        signal played()
         readonly property string translation: root.translationFor(originalText)
-        readonly property bool highlighted: heading || (!!root.lyrics?.synced && lineIndex === root.lyrics.activeIndex)
+        readonly property bool highlighted: lineIndex === activeLine
+        readonly property LyricStyle lineStyle: highlighted ? root.currentStyle
+            : lineIndex < activeLine ? root.playedStyle : root.upcomingStyle
         readonly property var cue: root.lyrics?.synced ? root.lyrics.lines?.[lineIndex] : null
         readonly property bool seekable: root.playerAvailable && !!root.lyrics?.canSeekLines
             && root.lyrics.player === root.activePlayer && !root.lyrics.settling
@@ -211,7 +251,10 @@ PluginComponent {
             if (!seekable)
                 return;
             const player = root.activePlayer;
-            if (root.lyrics.seekToLine(lineIndex) && !player.isPlaying && player.canPlay)
+            if (!root.lyrics.seekToLine(lineIndex))
+                return;
+            played();
+            if (!player.isPlaying && player.canPlay)
                 player.play();
         }
 
@@ -223,11 +266,13 @@ PluginComponent {
         StyledText {
             id: primary
             width: line.width
-            text: line.translation || line.originalText || (line.heading ? root.statusLine || "No lyrics" : "")
-            color: line.highlighted ? Theme.primary : Theme.surfaceText
-            font.pixelSize: line.heading ? Theme.fontSizeLarge : Theme.fontSizeMedium
-            font.weight: line.highlighted ? Font.DemiBold : Font.Normal
+            text: line.translation || line.originalText
+            color: line.lineStyle.color
+            font.family: line.lineStyle.family || resolvedFontFamily
+            font.pixelSize: line.lineStyle.size
+            font.weight: line.lineStyle.weight
             font.underline: line.seekable && hover.hovered
+            horizontalAlignment: root.lyricAlignment
             wrapMode: Text.Wrap
             Accessible.ignored: true
         }
@@ -236,9 +281,11 @@ PluginComponent {
             width: line.width
             text: line.translation ? line.originalText : ""
             visible: text.length > 0
-            color: Theme.surfaceVariantText
-            font.pixelSize: line.heading ? Theme.fontSizeMedium : Theme.fontSizeSmall
+            color: line.lineStyle.secondaryColor
+            font.family: primary.font.family
+            font.pixelSize: line.lineStyle.secondarySize
             font.underline: primary.font.underline
+            horizontalAlignment: root.lyricAlignment
             wrapMode: Text.Wrap
             Accessible.ignored: true
         }
@@ -252,6 +299,7 @@ PluginComponent {
         TapHandler {
             property var pressedPlayer
             property var pressedCue
+            property bool wasHighlighted
 
             enabled: line.seekable
             gesturePolicy: TapHandler.DragThreshold
@@ -259,20 +307,132 @@ PluginComponent {
                 if (pressed) {
                     pressedPlayer = root.activePlayer;
                     pressedCue = line.cue;
+                    wasHighlighted = line.highlighted;
                 }
             }
             onTapped: {
-                if (pressedPlayer === root.activePlayer && pressedCue === line.cue)
+                if (pressedPlayer === root.activePlayer && pressedCue === line.cue && (!wasHighlighted || line.highlighted))
                     line.playFromLine();
+            }
+        }
+    }
+
+    // Both pill orientations share one monitor of DMS's default output.
+    PwNodePeakMonitor {
+        id: outputMonitor
+        enabled: root.showVisualizer && root.shouldDisplay && root.playing && root.surfaceLive
+            && root.visible && (root.Window.window?.visible ?? false) && AudioService.pipewireReady && !!AudioService.sink
+        node: enabled ? AudioService.sink : null
+
+        property real pendingPeak: 0
+        property var samples: []
+        readonly property int capacity: 48
+
+        onNodeChanged: reset()
+        onPeakChanged: pendingPeak = Math.max(pendingPeak, peak)
+
+        function reset() {
+            pendingPeak = 0;
+            samples = [];
+        }
+
+        function sample() {
+            // Keep transients between ticks and make quiet passages visible.
+            const level = Math.sqrt(Math.min(1, Math.max(0, pendingPeak, peak)));
+            pendingPeak = 0;
+            if (level === 0 && !samples.some(value => value > 0)) {
+                samples = [];
+                return;
+            }
+            samples = [level].concat(samples.slice(0, capacity - 1));
+        }
+    }
+
+    onActivePlayerChanged: outputMonitor.reset()
+    onTrackTitleChanged: outputMonitor.reset()
+
+    Timer {
+        interval: Theme.reduceMotion ? 140 : 60
+        running: outputMonitor.enabled && (outputMonitor.samples.length > 0 || outputMonitor.pendingPeak > 0 || outputMonitor.peak > 0)
+        repeat: true
+        onTriggered: outputMonitor.sample()
+    }
+
+    component Waveform: Item {
+        id: waveform
+        required property bool background
+        readonly property int barCount: background ? Math.max(6, Math.min(outputMonitor.capacity, Math.round(width / 6))) : 6
+        readonly property real pitch: width / barCount
+
+        opacity: background ? 0.20 : 1
+        Accessible.ignored: true
+
+        Repeater {
+            model: waveform.barCount
+            delegate: Rectangle {
+                required property int index
+                readonly property real level: outputMonitor.samples[waveform.barCount - 1 - index] ?? 0
+
+                x: (index + 0.5) * waveform.pitch - width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                width: waveform.pitch * 0.68
+                height: Math.min(waveform.height, Math.max(waveform.background ? 0 : 2, Math.round(level * waveform.height)))
+                radius: width / 2
+                color: Theme.primary
+
+                Behavior on height {
+                    enabled: !Theme.reduceMotion
+                    NumberAnimation { duration: 70; easing.type: Easing.OutQuad }
+                }
+            }
+        }
+    }
+
+    component BarLyric: Item {
+        id: block
+        property bool stacked: false
+        readonly property bool trailing: root.visualizerPosition === "right"
+        readonly property bool backdrop: root.visualizerPosition === "background"
+        readonly property real extra: visualizer.active && !backdrop
+            ? (stacked ? visualizer.height + Theme.spacingXXS : visualizer.width + Theme.spacingXS) : 0
+
+        implicitWidth: stacked ? label.implicitWidth : label.width + extra
+        implicitHeight: label.height + (stacked ? extra : 0)
+        width: stacked ? label.width : implicitWidth
+
+        StyledText {
+            id: label
+            x: !block.stacked && !block.trailing ? block.extra : 0
+            y: block.stacked && !block.trailing ? block.extra : 0
+            width: block.stacked ? Math.min(root.maxTextWidth, 128) : Math.min(implicitWidth, root.maxTextWidth)
+            text: root.displayText
+            color: Theme.widgetTextColor
+            font.pixelSize: Theme.barTextSize(root.barThickness, root.barConfig?.fontScale, root.barConfig?.maximizeWidgetText)
+            font.weight: Font.Medium
+            horizontalAlignment: block.stacked ? Text.AlignHCenter : Text.AlignLeft
+            elide: Text.ElideRight
+            wrapMode: block.stacked ? Text.Wrap : Text.NoWrap
+            maximumLineCount: block.stacked ? 2 : 1
+        }
+
+        Loader {
+            id: visualizer
+            active: block.visible && !!outputMonitor.node
+            z: -1
+            width: block.stacked ? Math.min(label.width, Math.max(0, root.widgetThickness - 4))
+                : block.backdrop ? label.width : Math.max(18, Math.round(root.effectiveIconSize * 1.25))
+            height: block.stacked ? (block.backdrop ? label.height : label.font.pixelSize + 2)
+                : Math.min(label.height, Math.max(0, root.widgetThickness - 4))
+            x: block.stacked ? (block.width - width) / 2 : block.trailing ? block.width - width : 0
+            y: !block.stacked ? (block.height - height) / 2 : block.trailing ? block.height - height : 0
+            sourceComponent: Waveform {
+                background: block.backdrop
             }
         }
     }
 
     horizontalBarPill: Component {
         Item {
-            id: horizontal
-
-            readonly property real textWidth: Math.min(lyricText.implicitWidth, root.maxTextWidth)
             implicitWidth: root.shouldDisplay ? contentRow.implicitWidth : 0
             implicitHeight: contentRow.implicitHeight
 
@@ -289,15 +449,7 @@ PluginComponent {
                     visible: root.showIcon
                 }
 
-                StyledText {
-                    id: lyricText
-                    text: root.displayText
-                    width: horizontal.textWidth
-                    color: Theme.widgetTextColor
-                    font.pixelSize: Theme.barTextSize(root.barThickness, root.barConfig?.fontScale, root.barConfig?.maximizeWidgetText)
-                    font.weight: Font.Medium
-                    elide: Text.ElideRight
-                    wrapMode: Text.NoWrap
+                BarLyric {
                     anchors.verticalCenter: parent.verticalCenter
                 }
             }
@@ -324,18 +476,75 @@ PluginComponent {
                     visible: root.showIcon
                 }
 
-                StyledText {
+                BarLyric {
                     id: verticalText
-                    text: root.displayText
-                    width: Math.min(root.maxTextWidth, 128)
-                    color: Theme.widgetTextColor
-                    font.pixelSize: Theme.barTextSize(root.barThickness, root.barConfig?.fontScale, root.barConfig?.maximizeWidgetText)
-                    font.weight: Font.Medium
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 2
-                    elide: Text.ElideRight
+                    stacked: true
                     anchors.horizontalCenter: parent.horizontalCenter
+                }
+            }
+        }
+    }
+
+    pillRightClickAction: () => root.toggleWithMode("settings")
+
+    function toggleWithMode(mode) {
+        if (mode !== "settings") {
+            root.triggerPopout();
+            return;
+        }
+        root.surfaceContext?.ensureVisible(root);
+        const anchor = root.pillAnchor();
+        if (!anchor)
+            return;
+        settingsPopout.setTriggerPosition(anchor.trigger.x, anchor.trigger.y, anchor.trigger.width,
+            anchor.section, anchor.screen, anchor.position, anchor.thickness, anchor.spacing, anchor.config, root);
+        PopoutManager.requestPopout(settingsPopout, undefined, root.popoutTriggerId);
+    }
+
+    PluginPopout {
+        id: settingsPopout
+
+        pluginId: root.pluginId
+        contentWidth: root.popoutWidth
+        pluginContent: Component {
+            PopoutComponent {
+                headerText: "歌词设置"
+                spacing: Theme.spacingS
+                headerActions: Component {
+                    DActionButton {
+                        iconName: "close"
+                        tooltipText: "关闭设置"
+                        Accessible.name: tooltipText
+                        buttonSize: 36
+                        onClicked: settingsPopout.close()
+                    }
+                }
+
+                DFlickable {
+                    id: settingsView
+                    x: Theme.spacingS
+                    width: parent.width - 2 * Theme.spacingS
+                    height: Math.min(contentHeight, 520, (settingsPopout.screen?.height ?? 800) * 0.65)
+                    contentWidth: width
+                    contentHeight: settings.implicitHeight
+                    clip: true
+
+                    Loader {
+                        id: settings
+                        width: settingsView.width - Theme.spacingS
+                        // Use the same revision as DMS's settings page after a plugin reload.
+                        source: {
+                            const url = Qt.resolvedUrl("LyricsStatusSettings.qml").toString();
+                            return root.pluginService?.pluginComponentUrl?.(root.pluginId, url) ?? url;
+                        }
+                        onLoaded: attachSettings(item)
+                        function attachSettings(page) {
+                            page.compact = true;
+                            page.transientSurfaceTracker = settingsPopout.transientSurfaceTracker;
+                            // Let the sliders finish initializing before they can write settings.
+                            page.pluginService = Qt.binding(() => root.pluginService);
+                        }
+                    }
                 }
             }
         }
@@ -346,6 +555,7 @@ PluginComponent {
         Item {
             id: popoutSurface
 
+            property var parentPopout: null
             // Keep the text rectangle inside the cover's rounded corners, even at the end of the list.
             readonly property real contentInset: Math.max(Theme.spacingM, Math.ceil(Math.min(Theme.windowRadius, width / 2) / 3))
             implicitHeight: popoutColumn.implicitHeight + 2 * contentInset
@@ -370,6 +580,15 @@ PluginComponent {
                 headerActions: Component {
                     Row {
                         spacing: Theme.spacingXS
+
+                        DActionButton {
+                            visible: transcript.browsing && transcript.activeLine >= 0
+                            iconName: "my_location"
+                            tooltipText: "回到当前歌词"
+                            Accessible.name: tooltipText
+                            buttonSize: 36
+                            onClicked: transcript.resumeFollowing()
+                        }
 
                         DActionButton {
                             iconName: "skip_previous"
@@ -402,40 +621,137 @@ PluginComponent {
                     }
                 }
 
-                Column {
+                StyledText {
                     width: parent.width
-                    spacing: Theme.spacingS
+                    visible: transcript.count === 0
+                    text: root.lyrics?.state === "error" ? "Lyrics provider unavailable"
+                        : root.lyrics?.state === "none" ? "No lyrics found" : root.statusLine || "No lyrics"
+                    color: Theme.surfaceVariantText
+                    font.pixelSize: Theme.fontSizeMedium
+                    horizontalAlignment: root.lyricAlignment
+                    wrapMode: Text.Wrap
+                }
 
-                    LyricText {
-                        width: parent.width
-                        lineIndex: root.lyrics?.activeIndex ?? -1
-                        originalText: root.originalLyric
-                        heading: true
+                ListView {
+                    id: transcript
+                    width: parent.width
+                    height: Math.min(contentHeight, 360)
+                    clip: true
+                    spacing: root.translateLyrics ? Theme.spacingM : Theme.spacingS
+                    model: root.lyricLines || []
+                    // Leave space to center even the first and last cues. Short songs fit without scrolling.
+                    topMargin: root.lyrics?.synced && contentHeight > height ? height / 2 : 0
+                    bottomMargin: topMargin
+                    currentIndex: -1
+                    cacheBuffer: 0
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    readonly property bool showing: visible && (popoutSurface.parentPopout?.shouldBeVisible ?? true)
+                    readonly property int activeLine: root.lyrics?.synced ? root.lyrics.activeIndex ?? -1 : -1
+                    property bool browsing: false
+                    property bool positioned: false
+
+                    function resumeFollowing() {
+                        browsing = false;
+                        resumeTimer.stop();
+                        cancelFlick();
+                        Qt.callLater(followCurrent);
                     }
 
-                    StyledText {
-                        width: parent.width
-                        text: root.lyrics?.state === "error" ? "Lyrics provider unavailable" : (root.lyrics?.state === "none" ? "No lyrics found" : "")
-                        color: Theme.surfaceVariantText
-                        font.pixelSize: Theme.fontSizeSmall
-                        visible: text.length > 0
-                        wrapMode: Text.Wrap
+                    function resetFollowing() {
+                        scroll.stop();
+                        positioned = false;
+                        resumeFollowing();
                     }
 
-                    ListView {
-                        width: parent.width
-                        height: Math.min(contentHeight, 360)
-                        clip: true
-                        spacing: root.translateLyrics ? Theme.spacingS : Theme.spacingXS
-                        model: root.lyricLines || []
-
-                        delegate: LyricText {
-                            required property var modelData
-                            required property int index
-                            lineIndex: index
-                            width: ListView.view.width
-                            originalText: root.originalLineText(modelData, root.lyrics?.synced)
+                    function followCurrent() {
+                        if (!showing || browsing || moving || hold.pressed || !count || height <= 0 || !root.lyrics?.synced)
+                            return;
+                        const index = Math.max(0, activeLine);
+                        if (index >= count)
+                            return;
+                        forceLayout();
+                        // Let ListView instantiate distant rows before using their actual wrapped heights.
+                        const jump = !positioned || !itemAtIndex(index);
+                        if (jump) {
+                            scroll.stop();
+                            positioned = true;
+                            positionViewAtIndex(index, ListView.Center);
+                            forceLayout();
                         }
+                        const row = itemAtIndex(index);
+                        if (!row)
+                            return;
+                        // Align an exceptionally tall row at its beginning so the first words stay readable.
+                        const target = topMargin > 0 ? Math.round(row.y - Math.max(0, (height - row.height) / 2)) : originY;
+                        if (scroll.running && scroll.to === target)
+                            return;
+                        scroll.stop();
+                        if (jump || Theme.reduceMotion || Math.abs(contentY - target) < 1) {
+                            contentY = target;
+                        } else {
+                            scroll.to = target;
+                            scroll.start();
+                        }
+                    }
+
+                    onModelChanged: resetFollowing()
+                    onShowingChanged: resetFollowing()
+                    onActiveLineChanged: Qt.callLater(followCurrent)
+                    onTopMarginChanged: Qt.callLater(followCurrent)
+                    onHeightChanged: Qt.callLater(followCurrent)
+                    onWidthChanged: Qt.callLater(followCurrent)
+                    onMovementStarted: {
+                        scroll.stop();
+                        resumeTimer.stop();
+                        browsing = !!root.lyrics?.synced;
+                    }
+                    onMovementEnded: {
+                        if (browsing && !hold.pressed)
+                            resumeTimer.restart();
+                    }
+
+                    // Keep the line under the pointer still while the user decides whether to tap or drag.
+                    TapHandler {
+                        id: hold
+                        gesturePolicy: TapHandler.DragThreshold
+                        onPressedChanged: {
+                            if (pressed) {
+                                scroll.stop();
+                                resumeTimer.stop();
+                            } else if (transcript.browsing && !transcript.moving) {
+                                resumeTimer.restart();
+                            } else {
+                                Qt.callLater(transcript.followCurrent);
+                            }
+                        }
+                    }
+
+                    Timer {
+                        id: resumeTimer
+                        interval: 3500
+                        onTriggered: transcript.resumeFollowing()
+                    }
+
+                    NumberAnimation {
+                        id: scroll
+                        target: transcript
+                        property: "contentY"
+                        duration: 320
+                        easing.type: Easing.OutCubic
+                    }
+
+                    delegate: LyricText {
+                        required property var modelData
+                        required property int index
+                        lineIndex: index
+                        activeLine: transcript.activeLine
+                        width: transcript.width
+                        originalText: root.originalLineText(modelData, root.lyrics?.synced)
+                        onPlayed: transcript.resumeFollowing()
+                        // Translation arrival and wrapping can move the active row without changing its index.
+                        onYChanged: if (highlighted) Qt.callLater(transcript.followCurrent)
+                        onHeightChanged: if (highlighted) Qt.callLater(transcript.followCurrent)
                     }
                 }
             }
