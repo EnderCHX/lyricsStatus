@@ -26,8 +26,10 @@ PluginSettings {
         // saveValue also needs this default so switching an inherited true to false is saved.
         if (key === "showVisualizer")
             fallback = SettingsData.audioVisualizerEnabled === true;
+        if (key === "scrollLongLyrics")
+            fallback = true;
         const value = pluginService?.loadPluginData(pluginId, key, fallback) ?? fallback;
-        return key === "translateLyrics" || key === "showVisualizer" ? value === true : value;
+        return key === "translateLyrics" || key === "showVisualizer" || key === "scrollLongLyrics" ? value === true : value;
     }
 
     // DMS controls also call saveValue when loading values from the other view.
@@ -300,6 +302,41 @@ PluginSettings {
         settingKey: "showIcon"
         label: "显示歌词图标"
         description: "在歌词文本左侧显示图标"
+        defaultValue: true
+    }
+
+    StyledText {
+        id: effectLabel
+        text: "状态栏换句效果"
+        font.pixelSize: Theme.fontSizeMedium
+        font.weight: Theme.fontWeightMedium
+        color: Theme.surfaceText
+    }
+
+    ChoiceSetting {
+        settingKey: "barLyricEffect"
+        Accessible.name: effectLabel.text
+        // Keep the two-character labels inside their buttons at large theme font scales.
+        textSize: {
+            const buttonWidth = (width - spacing * (model.length - 1)) / model.length;
+            return Math.max(10, Math.min(Theme.fontSizeMedium, Math.floor(buttonWidth / 2 - Theme.spacingXS)));
+        }
+        model: [
+            {text: "上滚", value: "roll"},
+            {text: "下滚", value: "rollDown"},
+            {text: "左滑", value: "slide"},
+            {text: "右滑", value: "slideRight"},
+            {text: "淡入", value: "fade"},
+            {text: "缩放", value: "zoom"},
+            {text: "随机", value: "random"},
+            {text: "关闭", value: "none"}
+        ]
+    }
+
+    ToggleSetting {
+        settingKey: "scrollLongLyrics"
+        label: "长歌词自动横滚"
+        description: "横栏放不下整句时，向左滚动到句尾。关闭后用省略号显示。"
         defaultValue: true
     }
 

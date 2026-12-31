@@ -39,17 +39,23 @@ Item {
         readonly property var player: MprisController.player
         readonly property var horizontalBlock: horizontal.item.children[0].children[1]
         readonly property var verticalBlock: vertical.item.children[0].children[1]
-        readonly property var horizontalLabel: horizontalBlock.children[0]
-        readonly property var verticalLabel: verticalBlock.children[0]
+        readonly property var horizontalViewport: horizontalBlock.children[0]
+        readonly property var verticalViewport: verticalBlock.children[0]
+        readonly property var horizontalLabel: horizontalViewport.children[0].children[0]
+        readonly property var verticalLabel: verticalViewport.children[0].children[0]
         readonly property var horizontalWaveform: horizontalBlock.children[1]
         readonly property var verticalWaveform: verticalBlock.children[1]
         readonly property var cover: popup.item?.children[0]
         readonly property var column: popup.item?.children[1]
         readonly property var header: column?.children[0]
-        readonly property var albumArt: header?.children[0]
-        readonly property var actions: header?.children[1].children
-        readonly property var followButton: actions?.[0]
-        readonly property var buttons: actions ? Array.from(actions).slice(1) : []
+        readonly property var artworkSlot: header?.children[0]
+        readonly property var albumArt: artworkSlot?.children[0]
+        readonly property var followButton: artworkSlot?.children[1]
+        readonly property var trackInfo: header?.children[1]
+        readonly property var titleLabel: trackInfo?.children[0]
+        readonly property var artistLabel: trackInfo?.children[1]
+        readonly property var transport: header?.children[2]
+        readonly property var buttons: transport?.children
         readonly property var emptyLabel: column?.children[column.children.length - 2]
         readonly property var view: column?.children[column.children.length - 1]
 
@@ -77,6 +83,8 @@ Item {
             LyricsService.allowed = true;
             ProcessLog.starts = 0;
             ProcessLog.failToStart = false;
+            player.trackTitle = "测试曲目";
+            player.trackArtist = "测试歌手";
             player.canPlay = player.canSeek = true;
             player.position = player.playCalls = 0;
             player.skipped = 0;
@@ -248,16 +256,71 @@ Item {
             tryVerify(() => centered(48));
         }
 
+        function test_popupMotion() {
+            const lines = Array.from({length: 40}, (_, i) => ({t: i === 3 ? 4.25 : 2 * i, x: "滚动 " + i}));
+            const controller = loadTimedLyrics(lines);
+            tryVerify(() => centered(0));
+            verify(view.moveDuration(2) < view.moveDuration(1));
+            const start = view.contentY;
+            controller.activeIndex = 1;
+            tryVerify(() => view.focusProgress > 0 && view.focusProgress < 1 && view.contentY > start);
+            const current = view.itemAtIndex(1);
+            verify(current.scale < 1 && current.opacity < 1);
+            Theme.reduceMotion = true;
+            tryVerify(() => centered(1), 100);
+            compare(current.scale, 1);
+            compare(current.opacity, 1);
+            Theme.reduceMotion = false;
+            controller.activeIndex = 18;
+            tryVerify(() => centered(18), 150);
+            const edge = Array.from(view.contentItem.children).find(row => row.lineIndex >= 0
+                && row.y < view.contentY + 30 && row.y + row.height > view.contentY);
+            verify(!!edge && edge.opacity < 1);
+            mousePress(view.itemAtIndex(18), 12, 8);
+            compare(edge.opacity, 1);
+            mouseRelease(view.itemAtIndex(18), 12, 8);
+        }
+
+        function test_popupReflowDuringMotion() {
+            player.canSeek = false;
+            PluginService.saved = {currentLyricStyle: {size: 22}};
+            const controller = loadTimedLyrics(Array.from({length: 30}, (_, i) => ({
+                t: i * 5, x: i === 1 ? "换行测试".repeat(5) : "短句 " + i
+            })));
+            tryVerify(() => centered(0));
+            for (const index of [1, 2]) {
+                const row = view.itemAtIndex(index);
+                const centerY = () => row.mapToItem(view, 0, row.height / 2).y;
+                const before = centerY();
+                controller.activeIndex = index;
+                tryVerify(() => view.focusProgress > 0 && view.focusProgress < 0.8);
+                compare(row.children[0].lineCount, index === 1 ? 2 : 1);
+                // The line should advance from its old position even when the preceding row loses a line.
+                fuzzyCompare(centerY(), before + (view.height / 2 - before) * view.focusProgress, 2);
+                mousePress(row, 12, 8);
+                const held = centerY();
+                wait(100);
+                fuzzyCompare(centerY(), held, 0.5);
+                mouseRelease(row, 12, 8);
+                tryVerify(() => centered(index) && view.focusProgress === 1);
+            }
+        }
+
         function test_browseAndReturn() {
             player.isPlaying = false;
             const controller = loadTimedLyrics(Array.from({length: 80}, (_, i) => ({t: i * 2, x: "浏览 " + i})));
             verify(controller.seekToLine(24));
             tryVerify(() => centered(24));
+            const labelWidth = trackInfo.width;
+            const playPosition = buttons[1].mapToItem(popup, 0, 0);
             mouseWheel(view, 40, 90, 0, -360);
             tryVerify(() => view.browsing && !view.moving);
             const position = view.contentY;
             verify(followButton.visible);
             compare(followButton.Accessible.name, "回到当前歌词");
+            compare(followButton.mapToItem(header, 0, 0), artworkSlot.mapToItem(header, 0, 0));
+            compare(trackInfo.width, labelWidth);
+            compare(buttons[1].mapToItem(popup, 0, 0), playPosition);
             verify(controller.seekToLine(36));
             wait(400);
             compare(view.contentY, position);
@@ -1013,6 +1076,220 @@ Item {
             compare(ProcessLog.starts, 0);
         }
 
+        readonly property var barAnimations: ["roll", "rollDown", "slide", "slideRight", "fade", "zoom"]
+        readonly property var barEffects: [...barAnimations, "random", "none"]
+
+        function test_barMotionSettings() {
+            widget.parentScreen = {height: 900, y: 0};
+            PluginService.saved = {barLyricEffect: "invalid"};
+            PluginService.writes = 0;
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const page = dialogContents(PopoutManager.current).page;
+            const group = control(page, "barLyricEffect");
+            const toggle = control(page, "scrollLongLyrics");
+            compare(group.currentIndex, 0);
+            compare(widget.barLyricEffect, "roll");
+            verify(widget.scrollLongLyrics && toggle.value);
+            compare(PluginService.writes, 0);
+            const labels = ["上滚", "下滚", "左滑", "右滑", "淡入", "缩放", "随机", "关闭"];
+            for (const [i, effect] of barEffects.entries()) {
+                if (i > 0)
+                    selectChoice(page, "barLyricEffect", labels[i]);
+                compare(control(settings, "barLyricEffect").currentIndex, i);
+                compare(widget.barLyricEffect, effect);
+            }
+            selectChoice(settings, "barLyricEffect", "随机");
+            compare(group.model[group.currentIndex].value, "random");
+            page.ensureItemVisible(toggle);
+            mouseClick(toggle, 12, 12);
+            tryCompare(widget, "scrollLongLyrics", false);
+            verify(!control(settings, "scrollLongLyrics").value);
+            rightClickWidget();
+            rightClickWidget();
+            verify(waitForPolish(popup.Window.window));
+            const reopened = dialogContents(PopoutManager.current).page;
+            compare(control(reopened, "barLyricEffect").currentIndex, barEffects.indexOf("random"));
+            compare(control(reopened, "scrollLongLyrics").value, false);
+            compare(PluginService.writes, barEffects.length + 1);
+            selectChoice(reopened, "barLyricEffect", "上滚");
+            compare(widget.barLyricEffect, "roll");
+        }
+
+        function test_barEffectLabels() {
+            const group = control(settings, "barLyricEffect");
+            const width = settings.width;
+            const size = Theme.fontSizeMedium;
+            try {
+                Theme.fontSizeMedium = 21;
+                for (const available of [320, 364, 420]) {
+                    settings.width = available;
+                    verify(waitForPolish(popup.Window.window));
+                    const buttons = Array.from(group.children).filter(child => !!child.text);
+                    compare(buttons.length, barEffects.length);
+                    for (const button of buttons)
+                        verify(button.contentNaturalWidth <= button.width, button.text);
+                }
+            } finally {
+                settings.width = width;
+                Theme.fontSizeMedium = size;
+            }
+        }
+
+        function test_barTransition_data() {
+            return barEffects.map(effect => ({tag: effect, effect}));
+        }
+
+        function test_barTransition(data) {
+            PluginService.saved = {barLyricEffect: data.effect, showVisualizer: true, visualizerPosition: "right"};
+            const next = "这是竖栏需要换行的第二句";
+            const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 30, x: next}]);
+            const startWidth = horizontalViewport.width;
+            const startHeight = verticalViewport.height;
+            controller.activeIndex = 1;
+            compare(horizontalLabel.text, next);
+            compare(verticalLabel.text, horizontalLabel.text);
+            if (data.effect !== "none") {
+                const effect = widget.transitionEffect;
+                if (data.effect !== "random")
+                    compare(effect, data.effect);
+                tryVerify(() => [horizontalBlock, verticalBlock].every(block => block.progress > 0 && block.progress < 1), 200);
+                compare(widget.transitionEffect, effect);
+                verify(horizontalViewport.width > startWidth && horizontalViewport.width < horizontalLabel.width);
+                verify(verticalViewport.height > startHeight && verticalViewport.height < verticalLabel.height);
+                for (const clip of [horizontalViewport, verticalViewport]) {
+                    const incoming = clip.children[0];
+                    const outgoing = clip.children[1];
+                    verify(clip.clip && outgoing.visible);
+                    compare(outgoing.text, "开头");
+                    if (effect === "roll") {
+                        verify(incoming.y > 0 && outgoing.y < 0);
+                        fuzzyCompare(outgoing.y + outgoing.height, incoming.y, 0.01);
+                    } else if (effect === "rollDown") {
+                        verify(incoming.y < 0 && outgoing.y > 0);
+                        fuzzyCompare(incoming.y + incoming.height, outgoing.y, 0.01);
+                        fuzzyCompare(outgoing.y, incoming.height * clip.parent.progress, 0.01);
+                    } else if (effect === "slide") {
+                        verify(incoming.x > 0 && outgoing.x < 0);
+                        fuzzyCompare(outgoing.x + outgoing.width, incoming.x, 0.01);
+                    } else if (effect === "slideRight") {
+                        verify(incoming.x < 0 && outgoing.x > 0);
+                        fuzzyCompare(incoming.x + incoming.width, outgoing.x, 0.01);
+                        fuzzyCompare(outgoing.x, incoming.width * clip.parent.progress, 0.01);
+                    } else if (effect === "fade") {
+                        verify(incoming.opacity < 1 && outgoing.opacity < 1);
+                        compare(incoming.scale, 1);
+                    } else {
+                        compare(effect, "zoom");
+                        verify(incoming.scale < 1 && outgoing.scale > 1);
+                    }
+                }
+                verify(horizontalWaveform.x > horizontalViewport.width);
+                tryVerify(() => horizontalBlock.progress === 1 && verticalBlock.progress === 1);
+                compare(widget.transitionEffect, effect);
+            }
+            for (const clip of [horizontalViewport, verticalViewport]) {
+                compare(clip.parent.progress, 1);
+                compare(clip.children[0].x, 0);
+                compare(clip.children[0].y, 0);
+                compare(clip.children[0].opacity, 1);
+                compare(clip.children[0].scale, 1);
+                verify(!clip.children[1].visible);
+                compare(clip.children[1].text, "");
+            }
+            compare(horizontalViewport.width, horizontalLabel.width);
+            compare(verticalViewport.height, verticalLabel.height);
+        }
+
+        function test_randomBarTransitions() {
+            PluginService.saved = {barLyricEffect: "random"};
+            PluginService.writes = 0;
+            const controller = loadTimedLyrics(Array.from({length: 12}, (_, i) => ({t: i * 10, x: "换句 " + i})));
+            let last = "";
+            for (const index of [1, 2, 3, 4]) {
+                // DMS resamples the player's position when playback resumes.
+                verify(controller.seekToLine(index));
+                const effect = widget.transitionEffect;
+                verify(horizontalBlock.progress < 1 && verticalBlock.progress < 1);
+                verify(barAnimations.includes(effect) && effect !== last);
+                player.isPlaying = false;
+                compare(horizontalBlock.progress, 1);
+                compare(verticalBlock.progress, 1);
+                player.isPlaying = true;
+                last = effect;
+            }
+            controller.activeIndex = 8;
+            compare(horizontalBlock.progress, 1);
+            Theme.reduceMotion = true;
+            controller.activeIndex = 9;
+            compare(verticalBlock.progress, 1);
+            compare(widget.transitionEffect, last);
+            Theme.reduceMotion = false;
+            controller.activeIndex = 10;
+            verify(widget.transitionEffect !== last && horizontalBlock.progress < 1);
+            controller.activeIndex = 11;
+            compare(horizontalBlock.progress, 1);
+            compare(verticalBlock.progress, 1);
+            compare(PluginService.saved.barLyricEffect, "random");
+            compare(PluginService.writes, 0);
+        }
+
+        function test_barTransitionInterrupted() {
+            const controller = loadTimedLyrics(Array.from({length: 10}, (_, i) => ({t: i * 10, x: "换句 " + i})));
+            controller.activeIndex = 1;
+            verify(horizontalBlock.progress < 1);
+            controller.activeIndex = 2;
+            compare(horizontalLabel.text, "换句 2");
+            compare(horizontalBlock.progress, 1);
+            controller.activeIndex = 3;
+            verify(horizontalBlock.progress < 1);
+            PluginService.saved = {barLyricEffect: "slide"};
+            compare(horizontalBlock.progress, 1);
+            controller.activeIndex = 4;
+            verify(horizontalBlock.progress < 1);
+            Theme.reduceMotion = true;
+            compare(horizontalBlock.progress, 1);
+            controller.activeIndex = 5;
+            compare(horizontalBlock.progress, 1);
+            Theme.reduceMotion = false;
+            controller.activeIndex = 9;
+            compare(horizontalBlock.progress, 1);
+            LyricsService.controller = {pending: true, plainLines: []};
+            compare(horizontalLabel.text, "Loading lyrics…");
+            compare(horizontalBlock.progress, 1);
+        }
+
+        function test_scrollLongLyrics() {
+            PluginService.saved = {maxTextWidth: 80, showVisualizer: true, visualizerPosition: "background"};
+            const text = "这是一句较长的歌词";
+            const controller = loadTimedLyrics([{t: 0, x: text}, {t: 5, x: text}, {t: 10, x: "短句"}]);
+            const frame = horizontalViewport.children[0];
+            verify(frame.overflow > 0 && !horizontalLabel.truncated);
+            compare(horizontalViewport.width, 80);
+            compare(frame.offset, 0);
+            tryVerify(() => frame.offset > 1);
+            player.isPlaying = false;
+            const paused = frame.offset;
+            wait(120);
+            compare(frame.offset, paused);
+            player.isPlaying = true;
+            tryCompare(frame, "offset", frame.overflow);
+            compare(horizontalWaveform.width, 80);
+            compare(verticalLabel.x, 0);
+            controller.activeIndex = 1;
+            tryCompare(frame, "offset", 0);
+            compare(horizontalBlock.progress, 1);
+            Theme.reduceMotion = true;
+            verify(horizontalLabel.truncated && frame.overflow === 0);
+            Theme.reduceMotion = false;
+            PluginService.savePluginData(widget.pluginId, "scrollLongLyrics", false);
+            verify(horizontalLabel.truncated && frame.overflow === 0);
+            controller.activeIndex = 2;
+            compare(horizontalLabel.text, "短句");
+            verify(!horizontalLabel.truncated);
+            compare(frame.offset, 0);
+        }
+
         function test_visualizerInheritedPreference() {
             // An upgraded configuration can have a DMS preference and no plugin-specific key.
             PluginService.saved = {showIcon: false};
@@ -1064,6 +1341,7 @@ Item {
             compare(group.currentIndex, 0);
             compare(widget.visualizerPosition, "left");
             compare(control(settings, "showVisualizer").value, true);
+            page.ensureItemVisible(group);
             selectChoice(page, "visualizerPosition", "右侧");
             compare(control(settings, "visualizerPosition").currentIndex, 1);
             compare(widget.visualizerPosition, "right");
@@ -1129,8 +1407,8 @@ Item {
                     compare(horizontal.implicitWidth, width + horizontalWaveform.width + Theme.spacingXS);
                     compare(vertical.implicitHeight, height + verticalWaveform.height + Theme.spacingXXS);
                     if (mode === "left") {
-                        verify(horizontalWaveform.x + horizontalWaveform.width < horizontalLabel.x);
-                        verify(verticalWaveform.y + verticalWaveform.height < verticalLabel.y);
+                        verify(horizontalWaveform.x + horizontalWaveform.width < horizontalViewport.x);
+                        verify(verticalWaveform.y + verticalWaveform.height < verticalViewport.y);
                     } else {
                         verify(horizontalWaveform.x > textWidth);
                         verify(verticalWaveform.y > textHeight);
@@ -1571,9 +1849,83 @@ Item {
             insideCover(column);
             insideCover(view);
             insideCover(albumArt);
-            verify(buttons[0].mapToItem(header, 0, 0).x > albumArt.x + albumArt.width);
+            insideCover(trackInfo);
             for (const button of buttons)
                 insideCover(button);
+        }
+
+        function test_nowPlayingLayout() {
+            compare(titleLabel.text, player.trackTitle);
+            compare(artistLabel.text, player.trackArtist);
+            verify(titleLabel.font.pixelSize > artistLabel.font.pixelSize);
+            verify(titleLabel.font.weight > artistLabel.font.weight);
+            verify(buttons[1].width > buttons[0].width);
+            compare(buttons[0].width, buttons[2].width);
+            const height = popup.height;
+            for (const width of [388, 290, 388]) {
+                popup.width = width;
+                verify(waitForPolish(popup.Window.window));
+                verify(trackInfo.x > artworkSlot.x + artworkSlot.width);
+                fuzzyCompare(trackInfo.y + trackInfo.height / 2, artworkSlot.y + artworkSlot.height / 2, 1);
+                verify(artistLabel.y >= titleLabel.y + titleLabel.height);
+                compare(artistLabel.x, titleLabel.x);
+                verify(!titleLabel.truncated && !artistLabel.truncated);
+                if (width === 388) {
+                    verify(transport.x > trackInfo.x + trackInfo.width);
+                    fuzzyCompare(transport.y + transport.height / 2, artworkSlot.y + artworkSlot.height / 2, 1);
+                    compare(popup.height, height);
+                } else {
+                    verify(transport.y > Math.max(artworkSlot.y + artworkSlot.height, trackInfo.y + trackInfo.height));
+                    fuzzyCompare(transport.x + transport.width / 2, header.width / 2, 1);
+                }
+                for (const button of buttons) {
+                    fuzzyCompare(button.y + button.height / 2, transport.height / 2, 1);
+                    insideCover(button);
+                }
+                verify(view.y > header.y + header.height);
+            }
+        }
+
+        function test_longTrackLabels() {
+            const height = popup.height;
+            const position = buttons[1].mapToItem(popup, 0, 0);
+            player.trackTitle = "很长的歌名".repeat(5) + "\n现场版";
+            player.trackArtist = "LongArtistName".repeat(5);
+            verify(waitForPolish(popup.Window.window));
+            compare(titleLabel.text, player.trackTitle.replace("\n", " "));
+            compare(artistLabel.text, player.trackArtist);
+            compare(popup.height, height);
+            compare(buttons[1].mapToItem(popup, 0, 0), position);
+            for (const label of [titleLabel, artistLabel]) {
+                compare(label.lineCount, 1);
+                verify(label.truncated);
+                verify(label.mapToItem(header, label.width, 0).x < transport.x);
+                const tooltip = label.children[1];
+                mouseMove(label, 5, 5);
+                tryCompare(tooltip, "shown", true);
+                compare(tooltip.text, label.text);
+                mouseMove(albumArt, 5, 5);
+                tryCompare(tooltip, "shown", false);
+            }
+        }
+
+        function test_missingTrackLabels() {
+            const height = popup.height;
+            player.trackArtist = "  ";
+            verify(waitForPolish(popup.Window.window));
+            compare(titleLabel.text, player.trackTitle);
+            verify(!artistLabel.visible);
+            fuzzyCompare(trackInfo.y + titleLabel.height / 2, artworkSlot.height / 2, 1);
+            player.trackTitle = "";
+            player.trackArtist = "  只有歌手  ";
+            verify(waitForPolish(popup.Window.window));
+            compare(titleLabel.text, "只有歌手");
+            verify(!artistLabel.visible);
+            compare(popup.height, height);
+            player.trackArtist = "";
+            verify(waitForPolish(popup.Window.window));
+            verify(!titleLabel.visible && !artistLabel.visible);
+            compare(popup.height, height);
         }
 
         function test_replacingLongLyrics() {
@@ -1722,7 +2074,9 @@ Item {
         function test_switchPlayer() {
             MprisController.activePlayer = secondPlayer;
             compare(buttons[1].iconName, "play_arrow");
-            verify(!buttons[2].enabled && column.children[1].text.startsWith(secondPlayer.trackTitle));
+            verify(!buttons[2].enabled);
+            compare(titleLabel.text, secondPlayer.trackTitle);
+            compare(artistLabel.text, secondPlayer.trackArtist);
             mouseClick(buttons[0]);
             compare(secondPlayer.skipped, -1);
             compare(player.skipped, 0);

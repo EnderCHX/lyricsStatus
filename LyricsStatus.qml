@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Layouts
 import Quickshell.Io
 import Quickshell.Services.Pipewire
 import qs.Common
@@ -22,6 +23,12 @@ PluginComponent {
 
     readonly property bool onlyWhenPlaying: pluginData.onlyWhenPlaying ?? false
     readonly property bool showIcon: pluginData.showIcon ?? true
+    readonly property var barAnimations: ["roll", "rollDown", "slide", "slideRight", "fade", "zoom"]
+    readonly property string barLyricEffect: {
+        const effect = pluginData.barLyricEffect;
+        return barAnimations.includes(effect) || effect === "random" || effect === "none" ? effect : "roll";
+    }
+    readonly property bool scrollLongLyrics: (pluginData.scrollLongLyrics ?? true) === true
     // Existing installations inherit DMS's audio preference until the user makes a local choice.
     readonly property bool showVisualizer: (pluginData.showVisualizer ?? SettingsData.audioVisualizerEnabled) === true
     readonly property string visualizerPosition: {
@@ -79,11 +86,12 @@ PluginComponent {
     readonly property string trackTitle: playerAvailable ? String(activePlayer.trackTitle || "") : ""
     readonly property string trackArtist: playerAvailable ? String(activePlayer.trackArtist || "") : ""
     readonly property var lyricLines: lyrics?.synced ? lyrics.lines : lyrics?.plainLines
+    readonly property int activeLine: lyrics?.synced ? lyrics.activeIndex ?? -1 : -1
     readonly property string originalLyric: {
         if (!lyrics || !Array.isArray(lyricLines))
             return "";
         if (lyrics.synced)
-            return originalLineText(lyricLines[lyrics.activeIndex], true);
+            return originalLineText(lyricLines[activeLine], true);
         for (const line of lyricLines) {
             const value = originalLineText(line, false);
             if (value)
@@ -110,6 +118,12 @@ PluginComponent {
     }
     readonly property bool shouldDisplay: playerAvailable && displayText.length > 0 && shouldSubscribe
     readonly property int effectiveIconSize: Theme.barIconSize(root.barThickness, -4, root.barConfig?.maximizeWidgetIcons, root.barConfig?.iconScale)
+
+    // Leave time to read a short cue before the next transition, including at faster playback rates.
+    function cueDurationMs(index) {
+        const seconds = lyricLines?.[index + 1]?.t - lyricLines?.[index]?.t;
+        return seconds > 0 ? seconds * 1000 / (lyrics?.rate > 0 ? lyrics.rate : 1) : Infinity;
+    }
 
     function originalLineText(line, synced) {
         const value = synced ? line?.x : line;
@@ -442,6 +456,64 @@ PluginComponent {
         }
     }
 
+    // Pick once for all visible pills, and keep both frames on the same effect throughout the transition.
+    property string transitionEffect: ""
+    property int transitionLine: -1
+    // Returning to a cue after a seek should make a fresh choice.
+    onActiveLineChanged: if (transitionLine !== activeLine) transitionLine = -1
+
+    function chooseBarTransition() {
+        if (transitionLine === activeLine)
+            return;
+        transitionLine = activeLine;
+        if (barLyricEffect === "random") {
+            const choices = barAnimations.filter(effect => effect !== transitionEffect);
+            transitionEffect = choices[Math.floor(Math.random() * choices.length)];
+        } else {
+            transitionEffect = barLyricEffect;
+        }
+    }
+
+    component BarFrame: Item {
+        id: frame
+        required property bool stacked
+        required property bool scrollable
+        required property real phase
+        property alias text: label.text
+        property real offset: 0
+        readonly property real overflow: scrollable ? Math.max(0, label.contentWidth - width) : 0
+
+        // VerticalFit leaves implicitWidth at the requested font size.
+        implicitWidth: label.customFont && !stacked ? Math.min(label.contentWidth, label.width) : label.implicitWidth
+        implicitHeight: label.height
+        width: stacked ? label.width : Math.min(implicitWidth, root.maxTextWidth)
+        clip: overflow > 0
+        transformOrigin: stacked ? Item.Center : Item.Left
+        scale: root.transitionEffect === "zoom" ? 1 - phase * 0.14 : 1
+        opacity: root.transitionEffect === "fade" || root.transitionEffect === "zoom"
+            ? Math.max(0, 1 - Math.abs(phase) * 1.6) : 1 - Math.abs(phase) * 0.6
+
+        StyledText {
+            id: label
+            readonly property bool customFont: root.barStyle.customSize || !!root.barStyle.family
+            x: -Theme.snap(Math.min(frame.offset, frame.overflow), Window.window?.devicePixelRatio)
+            width: frame.stacked ? Math.min(root.maxTextWidth, customFont ? root.widgetThickness : 128)
+                : Math.min(implicitWidth, root.maxTextWidth)
+            height: customFont && !frame.stacked ? Math.min(implicitHeight, root.widgetThickness) : implicitHeight
+            color: root.barStyle.color
+            font.family: root.barStyle.family || resolvedFontFamily
+            font.pixelSize: customFont && frame.stacked
+                ? Math.min(root.barStyle.size, Math.max(minimumPixelSize, Math.floor(width))) : root.barStyle.size
+            font.weight: root.barStyle.weight
+            fontSizeMode: customFont && !frame.stacked ? Text.VerticalFit : Text.FixedSize
+            minimumPixelSize: root.barStyle.minimumSize
+            horizontalAlignment: frame.stacked ? Text.AlignHCenter : Text.AlignLeft
+            elide: frame.scrollable ? Text.ElideNone : Text.ElideRight
+            wrapMode: frame.stacked ? Text.Wrap : Text.NoWrap
+            maximumLineCount: frame.stacked ? 2 : 1
+        }
+    }
+
     component BarLyric: Item {
         id: block
         property bool stacked: false
@@ -449,43 +521,134 @@ PluginComponent {
         readonly property bool backdrop: root.visualizerPosition === "background"
         readonly property real extra: visualizer.active && !backdrop
             ? (stacked ? visualizer.height + Theme.spacingXXS : visualizer.width + Theme.spacingXS) : 0
+        readonly property bool live: visible && root.surfaceLive && root.shouldDisplay && !!Window.window?.visible
+            && !Theme.reduceMotion && root.activeLine >= 0 && !!root.lyricLine && !root.lyrics?.pending
+        readonly property bool canTransition: live && root.playing && root.barLyricEffect !== "none"
+        readonly property bool canScroll: live && !stacked && root.scrollLongLyrics
+        property int lastIndex: -1
+        property var lastLines: null
+        property real progress: 1
 
-        // VerticalFit leaves implicitWidth at the requested font size.
-        readonly property real textWidth: label.customFont && !stacked ? Math.min(label.contentWidth, label.width) : label.width
-        implicitWidth: stacked ? label.implicitWidth : textWidth + extra
-        implicitHeight: label.height + (stacked ? extra : 0)
-        width: stacked ? label.width : implicitWidth
+        implicitWidth: stacked ? current.implicitWidth : viewport.width + extra
+        implicitHeight: viewport.height + (stacked ? extra : 0)
+        width: stacked ? viewport.width : implicitWidth
 
-        StyledText {
-            id: label
-            readonly property bool customFont: root.barStyle.customSize || !!root.barStyle.family
+        function finishTransition() {
+            change.stop();
+            progress = 1;
+            previous.text = "";
+        }
+
+        function syncText() {
+            const index = root.activeLine;
+            const value = root.displayText;
+            if (lastLines === root.lyricLines && lastIndex === index && current.text === value)
+                return;
+            const animate = canTransition && lastLines === root.lyricLines && lastIndex >= 0
+                && index === lastIndex + 1 && current.text && current.text !== value && !change.running;
+            finishTransition();
+            if (animate) {
+                root.chooseBarTransition();
+                previous.text = current.text;
+                previous.offset = current.offset;
+            }
+            lastLines = root.lyricLines;
+            lastIndex = index;
+            current.text = value;
+            if (animate) {
+                progress = 0;
+                change.duration = Math.max(80, Math.min(300, root.cueDurationMs(index) * 0.55));
+                change.start();
+            }
+            Qt.callLater(startPan);
+        }
+
+        function startPan() {
+            pan.stop();
+            current.offset = 0;
+            if (current.overflow <= 0)
+                return;
+            const available = root.cueDurationMs(root.activeLine);
+            dwell.duration = Math.round(Math.min(750, available * 0.28));
+            // Glide once, leaving the last words in view. Cap the speed on unusually dense lines.
+            glide.duration = Math.round(Math.max(250, current.overflow * 6,
+                Math.min(current.overflow * 22, available - dwell.duration - 300)));
+            glide.to = current.overflow;
+            pan.start();
+        }
+
+        Component.onCompleted: syncText()
+        onCanTransitionChanged: if (!canTransition) finishTransition()
+        Connections {
+            target: root
+            function onDisplayTextChanged() { block.syncText(); }
+            // Repeated lines still need a fresh scroll even when their text is identical.
+            function onActiveLineChanged() { Qt.callLater(block.syncText); }
+            function onLyricLinesChanged() { Qt.callLater(block.syncText); }
+            function onBarLyricEffectChanged() { block.finishTransition(); }
+        }
+
+        NumberAnimation {
+            id: change
+            target: block
+            property: "progress"
+            to: 1
+            easing.type: Easing.BezierSpline
+            easing.bezierCurve: [0.22, 0.08, 0.18, 1, 1, 1]
+            onFinished: previous.text = ""
+        }
+
+        SequentialAnimation {
+            id: pan
+            paused: running && !root.playing
+            PauseAnimation { id: dwell }
+            NumberAnimation { id: glide; target: current; property: "offset" }
+        }
+
+        // Clip just the lyrics. The icon and waveform stay put while the text changes.
+        Item {
+            id: viewport
+            // A reversed transition starts one incoming frame offscreen. The two edges meet even as the viewport resizes.
+            readonly property real slideDistance: root.transitionEffect === "slide" ? previous.width
+                : root.transitionEffect === "slideRight" ? -current.width : 0
+            readonly property real rollDistance: root.transitionEffect === "roll" ? previous.height
+                : root.transitionEffect === "rollDown" ? -current.height : 0
             x: !block.stacked && !block.trailing ? block.extra : 0
             y: block.stacked && !block.trailing ? block.extra : 0
-            width: block.stacked ? Math.min(root.maxTextWidth, customFont ? root.widgetThickness : 128)
-                : Math.min(implicitWidth, root.maxTextWidth)
-            height: customFont && !block.stacked ? Math.min(implicitHeight, root.widgetThickness) : implicitHeight
-            text: root.displayText
-            color: root.barStyle.color
-            font.family: root.barStyle.family || resolvedFontFamily
-            font.pixelSize: customFont && block.stacked
-                ? Math.min(root.barStyle.size, Math.max(minimumPixelSize, Math.floor(width))) : root.barStyle.size
-            font.weight: root.barStyle.weight
-            fontSizeMode: customFont && !block.stacked ? Text.VerticalFit : Text.FixedSize
-            minimumPixelSize: root.barStyle.minimumSize
-            horizontalAlignment: block.stacked ? Text.AlignHCenter : Text.AlignLeft
-            elide: Text.ElideRight
-            wrapMode: block.stacked ? Text.Wrap : Text.NoWrap
-            maximumLineCount: block.stacked ? 2 : 1
+            width: current.width + (previous.width - current.width) * (1 - block.progress)
+            height: current.height + (previous.height - current.height) * (1 - block.progress)
+            clip: true
+
+            BarFrame {
+                id: current
+                stacked: block.stacked
+                scrollable: block.canScroll
+                phase: 1 - block.progress
+                x: phase * viewport.slideDistance
+                y: viewport.rollDistance ? phase * viewport.rollDistance : (parent.height - height) / 2
+                onOverflowChanged: Qt.callLater(block.startPan)
+            }
+
+            BarFrame {
+                id: previous
+                stacked: block.stacked
+                scrollable: block.canScroll
+                phase: -block.progress
+                visible: block.progress < 1
+                Accessible.ignored: true
+                x: phase * viewport.slideDistance
+                y: viewport.rollDistance ? phase * viewport.rollDistance : (parent.height - height) / 2
+            }
         }
 
         Loader {
             id: visualizer
             active: block.visible && !!outputMonitor.node
             z: -1
-            width: block.stacked ? Math.min(label.width, Math.max(0, root.widgetThickness - 4))
-                : block.backdrop ? block.textWidth : Math.max(18, Math.round(root.effectiveIconSize * 1.25))
-            height: block.stacked ? (block.backdrop ? label.height : label.font.pixelSize + 2)
-                : Math.min(label.height, Math.max(0, root.widgetThickness - 4))
+            width: block.stacked ? Math.min(viewport.width, Math.max(0, root.widgetThickness - 4))
+                : block.backdrop ? viewport.width : Math.max(18, Math.round(root.effectiveIconSize * 1.25))
+            height: block.stacked ? (block.backdrop ? viewport.height : Math.min(root.barStyle.size, viewport.width) + 2)
+                : Math.min(viewport.height, Math.max(0, root.widgetThickness - 4))
             x: block.stacked ? (block.width - width) / 2 : block.trailing ? block.width - width : 0
             y: !block.stacked ? (block.height - height) / 2 : block.trailing ? block.height - height : 0
             sourceComponent: Waveform {
@@ -614,6 +777,29 @@ PluginComponent {
         }
     }
 
+    component TrackLabel: StyledText {
+        id: label
+
+        width: parent.width
+        visible: text.length > 0
+        wrapMode: Text.NoWrap
+        elide: Text.ElideRight
+
+        MouseArea {
+            id: hover
+            anchors.fill: parent
+            acceptedButtons: Qt.NoButton
+            hoverEnabled: label.truncated
+        }
+
+        DTooltipHost {
+            target: label
+            hoverArea: hover
+            multiline: true
+            text: label.truncated ? label.text : ""
+        }
+    }
+
     popoutWidth: 420
     popoutContent: Component {
         Item {
@@ -639,52 +825,95 @@ PluginComponent {
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.margins: popoutSurface.contentInset
+                spacing: Theme.spacingS
                 clip: true
 
-                Item {
+                GridLayout {
+                    id: nowPlaying
+
+                    // Move the controls below the track before the title gets squeezed to a few letters.
+                    readonly property bool stacked: width < artworkSlot.implicitWidth + transport.implicitWidth
+                        + 2 * columnSpacing + 7 * Theme.fontSizeLarge
                     width: parent.width
-                    height: 40
+                    columns: stacked ? 2 : 3
+                    columnSpacing: Theme.spacingM
+                    rowSpacing: Theme.spacingS
 
-                    Widgets.MediaArtwork {
-                        id: albumArt
-                        anchors.left: parent.left
-                        anchors.leftMargin: Theme.spacingS
-                        width: parent.height
-                        height: width
-                        cornerRadius: width / 2
-                        artUrl: backdrop.artUrl
-                        Accessible.ignored: true
+                    Item {
+                        id: artworkSlot
+                        implicitWidth: 52
+                        implicitHeight: implicitWidth
 
-                        NumberAnimation on rotation {
-                            from: 0
-                            to: 360
-                            duration: 16000
-                            loops: Animation.Infinite
-                            running: albumArt.hasRenderedImage && albumArt.artUrl !== "" && !Theme.reduceMotion
-                            paused: running && (!root.playing || !popoutSurface.showing || !albumArt.Window.window?.visible)
-                            onStopped: albumArt.rotation = 0
+                        Widgets.MediaArtwork {
+                            id: albumArt
+                            anchors.fill: parent
+                            cornerRadius: width / 2
+                            artUrl: backdrop.artUrl
+                            Accessible.ignored: true
+
+                            NumberAnimation on rotation {
+                                from: 0
+                                to: 360
+                                duration: 16000
+                                loops: Animation.Infinite
+                                running: albumArt.hasRenderedImage && albumArt.artUrl !== "" && !Theme.reduceMotion
+                                paused: running && (!root.playing || !popoutSurface.showing || !albumArt.Window.window?.visible)
+                                onStopped: albumArt.rotation = 0
+                            }
                         }
-                    }
 
-                    Row {
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: Theme.spacingXS
-
+                        // Keep the text and playback targets still while browsing the lyrics.
                         DActionButton {
+                            anchors.centerIn: parent
                             visible: transcript.browsing && transcript.activeLine >= 0
                             iconName: "my_location"
                             tooltipText: "回到当前歌词"
                             Accessible.name: tooltipText
-                            buttonSize: 36
+                            buttonSize: parent.width
+                            radius: albumArt.cornerRadius
+                            iconSize: 24
+                            backgroundColor: Qt.alpha(Theme.primaryContainer, albumArt.hasRenderedImage ? 0.8 : 1)
+                            iconColor: Theme.accentOnPrimaryContainer
                             onClicked: transcript.resumeFollowing()
                         }
+                    }
+
+                    Column {
+                        id: trackInfo
+                        readonly property string title: root.trackTitle.trim().replace(/\s+/g, " ")
+                        readonly property string artist: root.trackArtist.trim().replace(/\s+/g, " ")
+
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 0
+
+                        TrackLabel {
+                            text: trackInfo.title || trackInfo.artist
+                            font.pixelSize: Theme.fontSizeLarge
+                            font.weight: Font.DemiBold
+                            color: Theme.surfaceText
+                        }
+
+                        TrackLabel {
+                            text: trackInfo.title ? trackInfo.artist : ""
+                            font.pixelSize: Theme.fontSizeMedium
+                            color: Theme.surfaceVariantText
+                        }
+                    }
+
+                    RowLayout {
+                        id: transport
+                        Layout.columnSpan: nowPlaying.stacked ? 2 : 1
+                        Layout.alignment: Qt.AlignCenter
+                        spacing: Theme.spacingXS
 
                         DActionButton {
                             iconName: "skip_previous"
                             tooltipText: "上一首"
                             Accessible.name: tooltipText
                             buttonSize: 36
+                            iconSize: 22
+                            iconFilled: true
+                            iconColor: Theme.surfaceText
                             enabled: !!root.activePlayer?.canGoPrevious
                             onClicked: root.activePlayer?.previous()
                         }
@@ -693,7 +922,9 @@ PluginComponent {
                             iconName: root.playing ? "pause" : "play_arrow"
                             tooltipText: root.playing ? "暂停" : "播放"
                             Accessible.name: tooltipText
-                            buttonSize: 36
+                            buttonSize: 40
+                            iconSize: 24
+                            iconFilled: true
                             backgroundColor: Theme.primary
                             iconColor: Theme.onPrimary
                             enabled: !!root.activePlayer?.canTogglePlaying
@@ -705,21 +936,17 @@ PluginComponent {
                             tooltipText: "下一首"
                             Accessible.name: tooltipText
                             buttonSize: 36
+                            iconSize: 22
+                            iconFilled: true
+                            iconColor: Theme.surfaceText
                             enabled: !!root.activePlayer?.canGoNext
                             onClicked: root.activePlayer?.next()
                         }
                     }
                 }
 
-                StyledText {
-                    width: parent.width
-                    leftPadding: Theme.spacingS
-                    bottomPadding: Theme.spacingS
-                    text: root.trackArtist ? root.trackTitle + " · " + root.trackArtist : root.trackTitle
-                    visible: text.length > 0
-                    font.pixelSize: Theme.fontSizeMedium
-                    color: Theme.surfaceVariantText
-                    wrapMode: Text.WordWrap
+                Widgets.DDivider {
+                    color: Qt.alpha(Theme.surfaceText, 0.12)
                 }
 
                 StyledText {
@@ -748,9 +975,20 @@ PluginComponent {
                     boundsBehavior: Flickable.StopAtBounds
 
                     readonly property bool showing: visible && popoutSurface.showing
-                    readonly property int activeLine: root.lyrics?.synced ? root.lyrics.activeIndex ?? -1 : -1
+                    readonly property int activeLine: root.activeLine
                     property bool browsing: false
                     property bool positioned: false
+                    property int lastLine: -1
+                    property real focusProgress: 1
+                    readonly property bool animationsAllowed: showing && !Theme.reduceMotion
+                    readonly property bool motionEnabled: animationsAllowed && !browsing && !hold.pressed
+                    readonly property var scrollCurve: [0.26, 0.06, 0.2, 1, 1, 1]
+
+                    function stopMotion() {
+                        scroll.stop();
+                        focusIn.stop();
+                        focusProgress = 1;
+                    }
 
                     function resumeFollowing() {
                         browsing = false;
@@ -760,9 +998,17 @@ PluginComponent {
                     }
 
                     function resetFollowing() {
-                        scroll.stop();
+                        stopMotion();
                         positioned = false;
+                        lastLine = -1;
                         resumeFollowing();
+                    }
+
+                    function moveDuration(index) {
+                        // DMS derives move (seconds) from the gap to the preceding cue.
+                        const move = root.lyricLines[index]?.move;
+                        const pace = Number.isFinite(move) ? Math.max(300, Math.min(520, move * 750)) : 420;
+                        return Math.round(Math.max(90, Math.min(pace, root.cueDurationMs(index) * 0.6)));
                     }
 
                     function followCurrent() {
@@ -773,9 +1019,9 @@ PluginComponent {
                             return;
                         forceLayout();
                         // Let ListView instantiate distant rows before using their actual wrapped heights.
-                        const jump = !positioned || !itemAtIndex(index);
+                        const jump = !positioned || !itemAtIndex(index) || (lastLine >= 0 && Math.abs(index - lastLine) > 4);
                         if (jump) {
-                            scroll.stop();
+                            stopMotion();
                             positioned = true;
                             positionViewAtIndex(index, ListView.Center);
                             forceLayout();
@@ -785,17 +1031,41 @@ PluginComponent {
                             return;
                         // Align an exceptionally tall row at its beginning so the first words stay readable.
                         const target = topMargin > 0 ? Math.round(row.y - Math.max(0, (height - row.height) / 2)) : originY;
-                        if (scroll.running && scroll.to === target)
+                        const changed = lastLine !== activeLine;
+                        const duration = moveDuration(index);
+                        if (changed) {
+                            focusIn.stop();
+                            focusProgress = 1;
+                            if (!jump && topMargin > 0 && motionEnabled && root.playing && lastLine >= 0 && activeLine === lastLine + 1) {
+                                focusIn.duration = duration;
+                                focusIn.start();
+                            }
+                            lastLine = activeLine;
+                        }
+                        if (scroll.running && scroll.to === target && motionEnabled)
                             return;
+                        // The two fonts can settle on successive layout passes before the first animation frame.
+                        const retarget = scroll.running ? Math.abs(contentY - scroll.from) > 1 : !changed;
                         scroll.stop();
-                        if (jump || Theme.reduceMotion || Math.abs(contentY - target) < 1) {
+                        if (jump || !motionEnabled || Math.abs(contentY - target) < 1) {
                             contentY = target;
                         } else {
+                            // Translation and font changes can move a row mid-flight. Correct from here, without another slow start.
+                            scroll.duration = retarget ? Math.min(duration, 220) : duration;
+                            scroll.easing.bezierCurve = retarget ? [0.15, 0.55, 0.28, 1, 1, 1] : scrollCurve;
+                            scroll.from = contentY;
                             scroll.to = target;
                             scroll.start();
                         }
                     }
 
+                    onAnimationsAllowedChanged: {
+                        if (!animationsAllowed) {
+                            stopMotion();
+                            if (Theme.reduceMotion)
+                                Qt.callLater(followCurrent);
+                        }
+                    }
                     onModelChanged: resetFollowing()
                     onShowingChanged: resetFollowing()
                     onActiveLineChanged: Qt.callLater(followCurrent)
@@ -818,7 +1088,6 @@ PluginComponent {
                         gesturePolicy: TapHandler.DragThreshold
                         onPressedChanged: {
                             if (pressed) {
-                                scroll.stop();
                                 resumeTimer.stop();
                             } else if (transcript.browsing && !transcript.moving) {
                                 resumeTimer.restart();
@@ -838,18 +1107,64 @@ PluginComponent {
                         id: scroll
                         target: transcript
                         property: "contentY"
-                        duration: 320
-                        easing.type: Easing.OutCubic
+                        paused: running && hold.pressed
+                        easing.type: Easing.BezierSpline
+                    }
+
+                    NumberAnimation {
+                        id: focusIn
+                        target: transcript
+                        property: "focusProgress"
+                        paused: running && hold.pressed
+                        from: 0
+                        to: 1
+                        easing.type: Easing.BezierSpline
+                        easing.bezierCurve: transcript.scrollCurve
                     }
 
                     delegate: LyricText {
+                        id: row
                         required property var modelData
                         required property int index
                         lineIndex: index
                         activeLine: transcript.activeLine
                         width: transcript.width
                         originalText: root.originalLineText(modelData, root.lyrics?.synced)
-                        onPlayed: transcript.resumeFollowing()
+                        // Save the visible positions before the new font sizes reflow the column.
+                        // Interpolate the difference without asking ListView to rewrap on every frame.
+                        property real oldCenter: 0
+                        property real oldHeight: 0
+                        onActiveLineChanged: {
+                            oldCenter = y + height / 2 + shift.y;
+                            oldHeight = height * scale;
+                        }
+                        readonly property real remaining: oldHeight > 0 ? 1 - transcript.focusProgress : 0
+                        transform: Translate {
+                            id: shift
+                            y: (row.oldCenter - row.y - row.height / 2) * row.remaining
+                        }
+                        transformOrigin: root.lyricAlignment === Text.AlignLeft ? Item.Left
+                            : root.lyricAlignment === Text.AlignRight ? Item.Right : Item.Center
+                        scale: {
+                            // When a second line appears, keep it inside the space vacated by its neighbors.
+                            const start = Math.min(highlighted ? 0.94 : 1, (oldHeight + transcript.spacing) / Math.max(1, height));
+                            return 1 - (1 - start) * remaining;
+                        }
+                        opacity: {
+                            if (!transcript.motionEnabled || !transcript.topMargin || transcript.activeLine < 0)
+                                return 1;
+                            if (highlighted)
+                                return 0.75 + 0.25 * transcript.focusProgress;
+                            const top = y + shift.y - transcript.contentY;
+                            const inset = Math.min(top + height, transcript.height - top);
+                            return 0.16 + 0.84 * Math.min(1, Math.max(0, inset / 56));
+                        }
+                        onPlayed: {
+                            // A clicked cue already has a visible target. Clear any pending shift before another tap.
+                            transcript.stopMotion();
+                            transcript.lastLine = transcript.activeLine;
+                            transcript.resumeFollowing();
+                        }
                         // Translation arrival and wrapping can move the active row without changing its index.
                         onYChanged: if (highlighted) Qt.callLater(transcript.followCurrent)
                         onHeightChanged: if (highlighted) Qt.callLater(transcript.followCurrent)
