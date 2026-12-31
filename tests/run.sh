@@ -71,6 +71,7 @@ qml_module qs.Widgets "$dms"/Widgets/{MediaArtBackdrop,MediaArtwork,DDivider,DSe
 
 # Limit singleton initialization to the controls' dependencies, without starting desktop services.
 mkdir -p qs/DCommon/Common
+ln -s "$dms/DCommon/assets" qs/DCommon/
 ln -s "$dms"/DCommon/Common/*.{qml,js} qs/DCommon/Common/
 awk '$1 != "singleton" || $2 ~ /^(Appearance|Fonts|Host|I18n|Style|Timing|SpringSolver)$/' "$dms/DCommon/Common/qmldir" > qs/DCommon/Common/qmldir
 mkdir -p qs/DCommon/Widgets

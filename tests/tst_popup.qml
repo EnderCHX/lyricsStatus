@@ -20,8 +20,17 @@ Item {
     Loader { id: horizontal; sourceComponent: widget.horizontalBarPill }
     Loader { id: vertical; sourceComponent: widget.verticalBarPill }
     Loader { id: popup; y: 80; width: widget.popoutWidth - 32; sourceComponent: widget.popoutContent }
-    MprisPlayer { id: secondPlayer; isPlaying: false; canGoNext: false; trackTitle: "第二个播放器" }
-    QtObject { id: headphones; property real level: 0 }
+    MprisPlayer { id: secondPlayer; isPlaying: false; canGoNext: false; trackTitle: "第二个播放器"; identity: "浏览器" }
+    QtObject {
+        id: headphones
+        property string name: "无线耳机"
+        property string icon: "headset"
+        property real level: 0
+    }
+    Component {
+        id: outputFactory
+        QtObject { required property string name }
+    }
 
     Component {
         id: controllerFactory
@@ -55,7 +64,9 @@ Item {
         readonly property var titleLabel: trackInfo?.children[0]
         readonly property var artistLabel: trackInfo?.children[1]
         readonly property var transport: header?.children[2]
-        readonly property var buttons: transport?.children
+        readonly property var sourceButton: transport?.children[0]
+        readonly property var buttons: Array.from(transport?.children ?? []).slice(1, -1)
+        readonly property var deviceButton: transport?.children[4]
         readonly property var progress: column?.children[1]
         readonly property var seekbar: progress?.item
         readonly property var emptyLabel: column?.children[column.children.length - 2]
@@ -83,6 +94,8 @@ Item {
             AudioService.output.level = 0;
             headphones.level = 0;
             AudioService.sink = AudioService.output;
+            AudioService.outputs = [AudioService.output, headphones];
+            AudioService.selections = 0;
             LyricsService.allowed = true;
             ProcessLog.starts = 0;
             ProcessLog.failToStart = false;
@@ -96,8 +109,12 @@ Item {
             secondPlayer.skipped = 0;
             secondPlayer.position = secondPlayer.playCalls = 0;
             secondPlayer.isPlaying = false;
+            secondPlayer.stopped = false;
+            secondPlayer.identity = "浏览器";
             player.isPlaying = player.canGoPrevious = player.canTogglePlaying = player.canGoNext = true;
             MprisController.activePlayer = player;
+            MprisController.availablePlayers = [player, secondPlayer];
+            MprisController.selections = 0;
             Theme.windowRadius = 24;
             Theme.reduceMotion = false;
             popup.width = widget.popoutWidth - 32;
@@ -2098,7 +2115,7 @@ Item {
             insideCover(view);
             insideCover(albumArt);
             insideCover(trackInfo);
-            for (const button of buttons)
+            for (const button of transport.children)
                 insideCover(button);
         }
 
@@ -2107,6 +2124,7 @@ Item {
             compare(artistLabel.text, player.trackArtist);
             verify(titleLabel.font.pixelSize > artistLabel.font.pixelSize);
             verify(titleLabel.font.weight > artistLabel.font.weight);
+            compare(transport.children.length, 5);
             verify(buttons[1].width > buttons[0].width);
             compare(buttons[0].width, buttons[2].width);
             const height = popup.height;
@@ -2126,7 +2144,7 @@ Item {
                     verify(transport.y > Math.max(artworkSlot.y + artworkSlot.height, trackInfo.y + trackInfo.height));
                     fuzzyCompare(transport.x + transport.width / 2, header.width / 2, 1);
                 }
-                for (const button of buttons) {
+                for (const button of transport.children) {
                     fuzzyCompare(button.y + button.height / 2, transport.height / 2, 1);
                     insideCover(button);
                 }
@@ -2312,6 +2330,207 @@ Item {
             tryCompare(albumArt, "hasRenderedImage", true);
             compare(albumArt.artUrl, cover.artUrl);
             compare(albumArt.rotation, 0);
+        }
+
+        function openChoices(button, count) {
+            mouseClick(button);
+            verify(waitForPolish(popup.Window.window));
+            verify(button.expanded);
+            const list = findChild(popup.item, "playbackChoices");
+            verify(!!list && list.visible);
+            tryCompare(list, "count", count);
+            insideCover(list);
+            return list;
+        }
+
+        function test_selectSource() {
+            compare(sourceButton.iconName, "assistant_device");
+            verify(sourceButton.Accessible.name.includes("收听来源"));
+            verify(sourceButton.tooltipText.includes(player.identity));
+            // Two windows can report the same application identity.
+            secondPlayer.identity = player.identity;
+            secondPlayer.position = 45;
+            const list = openChoices(sourceButton, 2);
+            verify(list.itemAtIndex(0).Accessible.selected);
+            const other = list.itemAtIndex(1);
+            verify(!other.Accessible.selected);
+            verify(other.Accessible.name.includes(secondPlayer.trackTitle));
+            mouseClick(other);
+            verify(!sourceButton.expanded);
+            compare(MprisController.selections, 1);
+            compare(widget.activePlayer, secondPlayer);
+            compare(titleLabel.text, secondPlayer.trackTitle);
+            compare(seekbar.value, 0.25);
+            compare(buttons[1].iconName, "play_arrow");
+            verify(!buttons[2].enabled);
+            verify(player.isPlaying && !secondPlayer.isPlaying);
+            compare(AudioService.selections, 0);
+            const reopened = openChoices(sourceButton, 2);
+            verify(reopened.itemAtIndex(1).Accessible.selected);
+            mouseClick(reopened.itemAtIndex(1));
+            verify(!sourceButton.expanded);
+            compare(MprisController.selections, 1);
+        }
+
+        function test_selectDevice() {
+            PluginService.saved = {showVisualizer: true};
+            LyricsService.controller = null;
+            popup.width = 290;
+            verify(waitForPolish(popup.Window.window));
+            const height = popup.height;
+            verify(deviceButton.Accessible.name.includes("播放设备"));
+            verify(deviceButton.tooltipText.includes(AudioService.output.name));
+            compare(deviceButton.iconName, "speaker");
+            const list = openChoices(deviceButton, 2);
+            compare(AudioService.refs, 1);
+            verify(popup.height > height);
+            verify(list.itemAtIndex(0).Accessible.selected);
+            compare(list.itemAtIndex(1).Accessible.name, headphones.name);
+            mouseClick(list.itemAtIndex(1));
+            verify(!deviceButton.expanded);
+            tryCompare(AudioService, "refs", 0);
+            tryCompare(popup, "height", height);
+            compare(AudioService.selections, 1);
+            compare(AudioService.sink, headphones);
+            compare(findChild(widget, "peakMonitor").node, headphones);
+            compare(deviceButton.iconName, "headset");
+            verify(deviceButton.tooltipText.includes(headphones.name));
+            compare(MprisController.selections, 0);
+            compare(player.position, 0);
+            verify(player.isPlaying);
+            const reopened = openChoices(deviceButton, 2);
+            verify(reopened.itemAtIndex(1).Accessible.selected);
+            mouseClick(reopened.itemAtIndex(1));
+            compare(AudioService.selections, 1);
+            tryCompare(AudioService, "refs", 0);
+        }
+
+        function test_choiceUpdates() {
+            secondPlayer.stopped = true;
+            const players = openChoices(sourceButton, 1);
+            compare(players.itemAtIndex(0).modelData, player);
+            secondPlayer.stopped = false;
+            tryCompare(players, "count", 2);
+            MprisController.activePlayer = secondPlayer;
+            secondPlayer.stopped = true;
+            tryCompare(players, "count", 2);
+            verify(waitForPolish(popup.Window.window));
+            verify(players.itemAtIndex(1).Accessible.selected);
+            MprisController.activePlayer = null;
+            MprisController.availablePlayers = [];
+            tryCompare(players, "count", 0);
+            mouseClick(players);
+            compare(MprisController.selections, 0);
+            AudioService.sink = null;
+            AudioService.pipewireReady = false;
+            const outputs = openChoices(deviceButton, 0);
+            verify(!sourceButton.expanded);
+            AudioService.pipewireReady = true;
+            tryCompare(outputs, "count", 2);
+            verify(waitForPolish(popup.Window.window));
+            // Unplug the pressed device before release.
+            mousePress(outputs.itemAtIndex(1));
+            AudioService.outputs = [AudioService.output];
+            tryCompare(outputs, "count", 1);
+            mouseRelease(outputs, 20, outputs.height + 15);
+            compare(AudioService.selections, 0);
+            verify(waitForPolish(popup.Window.window));
+            mouseClick(outputs.itemAtIndex(0));
+            compare(AudioService.sink, AudioService.output);
+            compare(AudioService.selections, 1);
+            tryCompare(AudioService, "refs", 0);
+        }
+
+        function test_choiceKeyboard() {
+            sourceButton.forceActiveFocus();
+            keyClick(Qt.Key_Return);
+            verify(sourceButton.expanded);
+            verify(waitForPolish(popup.Window.window));
+            const list = findChild(popup.item, "playbackChoices");
+            keyClick(Qt.Key_Down);
+            compare(list.currentIndex, 1);
+            verify(list.currentItem.activeFocus && list.currentItem.border.width > 0);
+            compare(widget.activePlayer, player);
+            keyClick(Qt.Key_Return);
+            compare(widget.activePlayer, secondPlayer);
+            verify(!sourceButton.expanded && sourceButton.activeFocus);
+            deviceButton.forceActiveFocus();
+            keyClick(Qt.Key_Space);
+            verify(deviceButton.expanded);
+            keyClick(Qt.Key_Escape);
+            verify(!deviceButton.expanded && deviceButton.activeFocus);
+            compare(AudioService.selections, 0);
+            tryCompare(AudioService, "refs", 0);
+        }
+
+        function test_choiceEscapeInPopout() {
+            widget.parentScreen = {height: 900, y: 0};
+            mouseClick(widget);
+            const dialog = PopoutManager.current;
+            try {
+                verify(waitForPolish(popup.Window.window));
+                const panel = dialog.item.children[0].children[0].item.children[1];
+                const controls = panel.children[0].children[2].children;
+                mouseClick(controls[4]);
+                verify(controls[4].expanded);
+                controls[2].forceActiveFocus();
+                keyClick(Qt.Key_Escape);
+                verify(dialog.shouldBeVisible && !controls[4].expanded);
+                tryCompare(AudioService, "refs", 0);
+                keyClick(Qt.Key_Escape);
+                verify(!dialog.shouldBeVisible);
+            } finally {
+                dialog.close();
+            }
+        }
+
+        function test_choiceScroll() {
+            popup.width = 290;
+            const outputs = Array.from({length: 12}, (_, i) => createTemporaryObject(
+                outputFactory, widget, {name: "测试播放设备名称很长很长很长很长很长 " + i}));
+            AudioService.outputs = outputs;
+            AudioService.sink = outputs[11];
+            const list = openChoices(deviceButton, outputs.length);
+            verify(list.contentHeight > list.height);
+            tryVerify(() => list.atYEnd);
+            compare(list.currentIndex, 11);
+            verify(list.currentItem.Accessible.selected);
+            compare(list.currentItem.tooltipText, outputs[11].name);
+            mouseWheel(list, 40, 30, 0, 1200);
+            tryVerify(() => list.atYBeginning && !list.moving);
+            mouseClick(list.itemAtIndex(0));
+            compare(AudioService.sink, outputs[0]);
+            compare(AudioService.selections, 1);
+            verify(!deviceButton.expanded);
+            AudioService.sink = AudioService.output;
+            AudioService.outputs = [AudioService.output, headphones];
+        }
+
+        function test_choiceDismissal() {
+            loadTimedLyrics(Array.from({length: 40}, (_, i) => ({t: i * 2, x: "测试行 " + i})));
+            const height = popup.height;
+            openChoices(deviceButton, 2);
+            compare(popup.height, height);
+            mouseClick(view, 10, view.height - 40);
+            verify(!deviceButton.expanded);
+            compare(player.position, 0);
+            openChoices(sourceButton, 2);
+            mouseClick(sourceButton);
+            verify(!sourceButton.expanded);
+            openChoices(deviceButton, 2);
+            popup.item.parentPopout = {shouldBeVisible: false};
+            popup.item.parentPopout = null;
+            verify(!deviceButton.expanded);
+            tryCompare(AudioService, "refs", 0);
+            openChoices(deviceButton, 2);
+            popup.active = false;
+            try {
+                tryCompare(AudioService, "refs", 0);
+                compare(AudioService.selections, 0);
+                compare(MprisController.selections, 0);
+            } finally {
+                popup.active = true;
+            }
         }
 
         function test_controls_data() {

@@ -2,8 +2,11 @@ import QtQuick
 import Quickshell.Services.Mpris
 
 QtObject {
+    property string identity: "音乐播放器"
     property bool isPlaying: true
-    readonly property int playbackState: isPlaying ? MprisPlaybackState.Playing : MprisPlaybackState.Paused
+    property bool stopped: false
+    readonly property int playbackState: stopped ? MprisPlaybackState.Stopped
+        : isPlaying ? MprisPlaybackState.Playing : MprisPlaybackState.Paused
     property bool canGoPrevious: true
     property bool canGoNext: true
     property bool canTogglePlaying: true

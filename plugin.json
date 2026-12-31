@@ -17,6 +17,8 @@
         "settings_read",
         "settings_write",
         "mpris_control",
+        "audio_read",
+        "audio_control",
         "process",
         "network"
     ]

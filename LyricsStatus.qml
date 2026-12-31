@@ -806,6 +806,177 @@ PluginComponent {
         }
     }
 
+    component PlaybackSelector: DActionButton {
+        id: triggerButton
+
+        required property Loader panel
+        property bool devices: false
+        readonly property var current: devices ? AudioService.sink : root.activePlayer
+        readonly property bool expanded: panel.sourceComponent === pickerComponent
+        readonly property string label: devices ? "播放设备" : "收听来源"
+
+        function nameFor(item) {
+            if (devices)
+                return AudioService.displayName(item) || "未知设备";
+            return item?.identity || item?.desktopEntry || "未知播放器";
+        }
+
+        iconName: devices ? AudioService.sinkIcon(current) : "assistant_device"
+        buttonSize: 32
+        iconSize: 20
+        backgroundColor: expanded ? Theme.primaryContainer : "transparent"
+        iconColor: expanded ? Theme.accentOnPrimaryContainer : Theme.surfaceVariantText
+        tooltipText: "切换" + label + (current ? "（当前：" + nameFor(current) + "）" : "")
+        Accessible.name: tooltipText
+        Accessible.expanded: expanded
+        onClicked: panel.sourceComponent = expanded ? null : pickerComponent
+
+        Component {
+            id: pickerComponent
+
+            PlaybackPicker {
+                selector: triggerButton
+                onDismissed: {
+                    triggerButton.panel.sourceComponent = null;
+                    triggerButton.forceActiveFocus();
+                }
+            }
+        }
+    }
+
+    component PlaybackPicker: Rectangle {
+        id: picker
+
+        required property PlaybackSelector selector
+        signal dismissed()
+        readonly property bool devices: selector.devices
+        // Match the DMS media panel, including its player exclusions and hidden outputs.
+        readonly property var choices: devices ? AudioService.getAvailableSinks()
+            : MprisController.availablePlayers.filter(p => p && (p === root.activePlayer || !MprisController.isIdle(p)))
+        readonly property int rowHeight: Math.max(40, Math.ceil(Theme.fontSizeMedium * 1.6) + 2 * Theme.spacingS)
+
+        implicitHeight: options.y + options.height + Theme.spacingXS
+        color: Qt.alpha(Theme.cardSurface, 1)
+        radius: Theme.spacingM
+        Keys.onEscapePressed: dismissed()
+
+        Component.onCompleted: {
+            if (devices)
+                AudioService.addRef();
+            options.forceActiveFocus();
+        }
+        Component.onDestruction: if (devices) AudioService.removeRef()
+
+        StyledText {
+            id: heading
+            anchors.left: parent.left
+            anchors.leftMargin: Theme.spacingM
+            anchors.right: closeButton.left
+            anchors.verticalCenter: closeButton.verticalCenter
+            text: picker.devices ? "播放设备（系统默认输出）" : "收听来源"
+            color: Theme.surfaceVariantText
+            font.pixelSize: Theme.fontSizeSmall
+            wrapMode: Text.NoWrap
+        }
+
+        DActionButton {
+            id: closeButton
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.spacingXS
+            y: Theme.spacingXS
+            buttonSize: 32
+            iconSize: 18
+            iconName: "close"
+            tooltipText: "关闭" + picker.selector.label + "列表"
+            onClicked: picker.dismissed()
+        }
+
+        DListView {
+            id: options
+            objectName: "playbackChoices"
+            x: Theme.spacingXS
+            y: closeButton.y + closeButton.height
+            width: parent.width - 2 * x
+            spacing: Theme.spacingXXS
+            height: Math.min(5, Math.max(1, count)) * (picker.rowHeight + spacing) - spacing
+            clip: true
+            fadeEdges: false
+            model: picker.choices
+            currentIndex: Math.max(0, picker.choices.indexOf(picker.selector.current))
+            Accessible.name: heading.text
+
+            StyledText {
+                anchors.centerIn: parent
+                visible: options.count === 0
+                text: picker.devices ? "暂无可用的播放设备" : "暂无可用的播放器"
+                color: Theme.surfaceVariantText
+                font.pixelSize: Theme.fontSizeMedium
+            }
+
+            delegate: DListItem {
+                id: choice
+                required property int index
+                required property var modelData
+                readonly property string label: {
+                    const name = picker.selector.nameFor(modelData);
+                    if (picker.devices)
+                        return name;
+                    return [name, modelData?.trackTitle, modelData?.trackArtist].filter(Boolean).join(" · ");
+                }
+                width: options.width
+                height: picker.rowHeight
+                firstInGroup: index === 0
+                lastInGroup: index === options.count - 1
+                isSelected: modelData === picker.selector.current
+                // ListView moves focus with the arrow keys without setting the button's visualFocus.
+                border.width: activeFocus && !isSelected ? 2 : 0
+                border.color: Theme.focusRingColor
+                Accessible.name: caption.text
+                tooltipText: caption.truncated ? caption.text : ""
+                onClicked: {
+                    if (!modelData || !picker.choices.includes(modelData))
+                        return;
+                    if (!isSelected) {
+                        if (picker.devices)
+                            AudioService.setSink(modelData);
+                        else
+                            MprisController.setActivePlayer(modelData);
+                    }
+                    picker.dismissed();
+                }
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: Theme.spacingM
+                    anchors.rightMargin: Theme.spacingM
+                    spacing: Theme.spacingS
+
+                    DIcon {
+                        name: picker.devices ? AudioService.sinkIcon(choice.modelData)
+                            : choice.modelData?.isPlaying ? "equalizer" : "music_note"
+                        size: 20
+                        color: choice.contentColor
+                    }
+                    StyledText {
+                        id: caption
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: choice.label.replace(/\s+/g, " ")
+                        color: choice.contentColor
+                        font.pixelSize: Theme.fontSizeMedium
+                        wrapMode: Text.NoWrap
+                    }
+                    DIcon {
+                        visible: choice.isSelected
+                        name: "check"
+                        size: 20
+                        color: choice.contentColor
+                    }
+                }
+            }
+        }
+    }
+
     component PlaybackProgress: Loader {
         id: progress
 
@@ -898,7 +1069,17 @@ PluginComponent {
             readonly property real halfPadding: PopoutMetrics.contentPadding / 2
             // Keep the text rectangle inside the cover's rounded corners, even at the end of the list.
             readonly property real contentInset: Math.max(Theme.spacingM, Math.ceil(Math.min(backdrop.radius, backdrop.width / 2) / 3))
-            implicitHeight: popoutColumn.implicitHeight + 2 * (contentInset - halfPadding)
+            // A short or missing transcript still needs enough room to choose a player or output.
+            implicitHeight: Math.max(popoutColumn.implicitHeight, selectionPanel.item
+                ? selectionPanel.y - popoutColumn.y + selectionPanel.height : 0) + 2 * (contentInset - halfPadding)
+            onShowingChanged: if (!showing) selectionPanel.sourceComponent = null
+
+            // The user can move focus back to the transport while the picker is open.
+            Keys.onEscapePressed: event => {
+                event.accepted = !!selectionPanel.item;
+                if (event.accepted)
+                    selectionPanel.sourceComponent = null;
+            }
 
             Widgets.MediaArtBackdrop {
                 id: backdrop
@@ -995,6 +1176,10 @@ PluginComponent {
                         Layout.alignment: Qt.AlignCenter
                         spacing: Theme.spacingXS
 
+                        PlaybackSelector {
+                            panel: selectionPanel
+                        }
+
                         DActionButton {
                             iconName: "skip_previous"
                             tooltipText: "上一首"
@@ -1031,10 +1216,16 @@ PluginComponent {
                             enabled: !!root.activePlayer?.canGoNext
                             onClicked: root.activePlayer?.next()
                         }
+
+                        PlaybackSelector {
+                            panel: selectionPanel
+                            devices: true
+                        }
                     }
                 }
 
                 PlaybackProgress {
+                    id: progressStrip
                     showing: popoutSurface.showing
                     onSeeked: if (root.lyrics?.synced) transcript.resetFollowing()
                 }
@@ -1052,6 +1243,7 @@ PluginComponent {
 
                 ListView {
                     id: transcript
+                    enabled: !selectionPanel.item
                     width: parent.width
                     height: Math.min(contentHeight, 360)
                     clip: true
@@ -1266,6 +1458,22 @@ PluginComponent {
                         onHeightChanged: if (highlighted) Qt.callLater(transcript.followCurrent)
                     }
                 }
+            }
+
+            // Keep the transport and seek bar accessible. A tap on the lyrics only dismisses the list.
+            MouseArea {
+                visible: !!selectionPanel.item
+                anchors.fill: backdrop
+                anchors.topMargin: selectionPanel.y - backdrop.y
+                onClicked: selectionPanel.sourceComponent = null
+            }
+
+            Loader {
+                id: selectionPanel
+                x: popoutColumn.x
+                y: popoutColumn.y + progressStrip.y + progressStrip.height
+                width: popoutColumn.width
+                focus: !!item
             }
         }
     }
