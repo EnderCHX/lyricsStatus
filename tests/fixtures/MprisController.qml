@@ -13,7 +13,12 @@ QtObject {
         activePlayer = candidate;
     }
 
-    readonly property bool refreshingPosition: false
+    property bool refreshingPosition: false
+    function refreshPosition(candidate) {
+        refreshingPosition = true;
+        candidate.positionChanged();
+        refreshingPosition = false;
+    }
     property int positionConsumers: 0
     function addPositionRef() { positionConsumers++; }
     function removePositionRef() { positionConsumers--; }

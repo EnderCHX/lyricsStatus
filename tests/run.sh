@@ -51,7 +51,6 @@ qml_module Quickshell.Services.Mpris "$fixtures/MprisPlayer.qml" "$work/MprisPla
 qml_module Quickshell.Services.Pipewire "$fixtures/PwNodePeakMonitor.qml"
 # Exercise the installed LyricsController and bar mouse handlers without a backend.
 singleton MediaOptions 'property var enabledLyricsProviders: []; property bool waveProgress: false'
-singleton DMSService 'property var capabilities: ["lyrics"]; property bool isConnected: false'
 singleton PopoutMetrics 'readonly property int contentPadding: 16'
 singleton Log 'function scoped(name) { return console; }'
 singleton LayerShell 'function envUsesOverlay(name, fallback) { return false; }'
@@ -65,8 +64,8 @@ qml_module qs.Modules.DBar "$fixtures/BarMetrics.qml"
 qml_module qs.Modules.SurfaceWidgets "$dms/Modules/SurfaceWidgets/BarPill.qml"
 ln -s "$dms/Common/QmlUtils.js" qs/Common/
 qml_module qs.Modules.Plugins "$dms"/Modules/Plugins/{BasePill,PluginComponent,PluginSettings,PluginPopout,PopoutComponent,ToggleSetting,SliderSetting}.qml
-qml_module qs.Services "$fixtures"/{MprisController,TrackArtService,LyricsService,PluginService,AudioService,PopoutService}.qml \
-    "$work"/{DMSService,BlurService,BarWidgetService,CompositorService}.qml "$dms"/Services/{LyricsSubscription,LyricsController}.qml
+qml_module qs.Services "$fixtures"/{MprisController,TrackArtService,LyricsService,PluginService,AudioService,PopoutService,DMSService}.qml \
+    "$work"/{BlurService,BarWidgetService,CompositorService}.qml "$dms"/Services/{LyricsSubscription,LyricsController}.qml
 qml_module qs.Widgets "$dms"/Widgets/{MediaArtBackdrop,MediaArtwork,DDivider,DSeekbar}.qml "$fixtures/DPopout.qml"
 
 # Limit singleton initialization to the controls' dependencies, without starting desktop services.
@@ -82,5 +81,5 @@ unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE DISPLAY WAYLAND_DISPLAY
 export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QML_DISABLE_DISK_CACHE=1
 for scale in 1 1.25 2; do
     echo "QT_SCALE_FACTOR=$scale"
-    QT_SCALE_FACTOR=$scale timeout 30s "$qt/qmltestrunner" -input tst_popup.qml -import "$work"
+    QT_SCALE_FACTOR=$scale timeout 45s "$qt/qmltestrunner" -input tst_popup.qml -import "$work"
 done

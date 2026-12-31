@@ -3,6 +3,7 @@ import Quickshell.Services.Mpris
 
 QtObject {
     property string identity: "音乐播放器"
+    property string dbusName: ""
     property bool isPlaying: true
     property bool stopped: false
     readonly property int playbackState: stopped ? MprisPlaybackState.Stopped
@@ -16,6 +17,7 @@ QtObject {
     property bool positionSupported: true
     property real length: 180
     property real position: 0
+    property real rate: 1
     property int playCalls: 0
     property int skipped: 0
     property string trackTitle: "测试曲目"

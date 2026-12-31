@@ -85,12 +85,19 @@ PluginComponent {
 
     readonly property string trackTitle: playerAvailable ? String(activePlayer.trackTitle || "") : ""
     readonly property string trackArtist: playerAvailable ? String(activePlayer.trackArtist || "") : ""
-    readonly property var lyricLines: lyrics?.synced ? lyrics.lines : lyrics?.plainLines
-    readonly property int activeLine: lyrics?.synced ? lyrics.activeIndex ?? -1 : -1
+    readonly property real seekDuration: activePlayer?.positionSupported && activePlayer.lengthSupported
+        && Number.isFinite(activePlayer.length) && activePlayer.length > 0 ? activePlayer.length : 0
+    readonly property var lrcLines: lyrics?.synced ? null : parseLrc(lyrics?.plainLines)
+    readonly property bool timedLyrics: !!lyrics?.synced || !!lrcLines
+    readonly property var lyricLines: lyrics?.synced ? lyrics.lines : lrcLines ?? lyrics?.plainLines
+    readonly property int activeLine: lyricClock.index
+    readonly property bool canSeekLines: lyrics?.synced
+        ? playerAvailable && lyrics.player === activePlayer && !lyrics.settling && !!lyrics.canSeekLines
+        : !!lyricClock.lines && !!activePlayer?.canSeek && seekDuration > 0
     readonly property string originalLyric: {
         if (!lyrics || !Array.isArray(lyricLines))
             return "";
-        if (lyrics.synced)
+        if (timedLyrics)
             return originalLineText(lyricLines[activeLine], true);
         for (const line of lyricLines) {
             const value = originalLineText(line, false);
@@ -119,10 +126,195 @@ PluginComponent {
     readonly property bool shouldDisplay: playerAvailable && displayText.length > 0 && shouldSubscribe
     readonly property int effectiveIconSize: Theme.barIconSize(root.barThickness, -4, root.barConfig?.maximizeWidgetIcons, root.barConfig?.iconScale)
 
+    // DMS passes embedded xesam:asText through as plainLines, even for LRC.
+    // Leave the shared controller untouched and keep mixed or invalid text intact.
+    function parseLrc(lines) {
+        if (!Array.isArray(lines) || !lines.length)
+            return null;
+        const stamp = /^\[(\d{1,3}):([0-5]\d)(?:\.(\d{1,3}))?\]\s*/;
+        const cues = [];
+        let offset = 0;
+        for (const raw of lines) {
+            if (typeof raw !== "string")
+                return null;
+            let text = raw.trim();
+            if (!text || /^\[(?:ar|ti|al|au|by|re|ve|length):.*\]$/i.test(text))
+                continue;
+            const shift = /^\[offset:\s*([+-]?\d{1,8})\]$/i.exec(text);
+            if (shift) {
+                offset = Number(shift[1]);
+                continue;
+            }
+            const times = [];
+            let match = stamp.exec(text);
+            if (!match)
+                return null;
+            while (match) {
+                const ms = Number((match[3] ?? "").padEnd(3, "0"));
+                times.push((Number(match[1]) * 60 + Number(match[2])) * 1000 + ms);
+                text = text.slice(match[0].length);
+                match = stamp.exec(text);
+            }
+            for (const t of times)
+                cues.push({t, x: text});
+        }
+        if (!cues.some(cue => cue.x))
+            return null;
+        // A positive LRC offset advances the lyrics. Group simultaneous lines as DMS does.
+        const result = [];
+        for (const cue of cues.sort((a, b) => a.t - b.t)) {
+            cue.t = Math.max(0, cue.t - offset) / 1000;
+            const last = result[result.length - 1];
+            if (last?.t === cue.t)
+                last.x = [last.x, cue.x].filter(Boolean).join("\n");
+            else
+                result.push(cue);
+        }
+        return result;
+    }
+
+    // Both kinds of timed lyrics and the seek bar use the same player clock.
+    // Quickshell's position is extrapolated and can miss a seek indefinitely.
+    Timer {
+        id: lyricClock
+        readonly property var player: root.activePlayer?.positionSupported ? root.activePlayer : null
+        readonly property var lines: player && root.timedLyrics && subscription.active && root.lyrics?.player === player
+            && !root.lyrics.pending && !root.lyrics.settling && !root.lyrics.refreshPending ? root.lyricLines : null
+        readonly property real speed: player && root.playing ? player.rate ?? 1 : 0
+        readonly property string busName: player && (lines || progressUsers) && DMSService.isConnected
+            && !MprisController.isIdle(player) ? player.dbusName : ""
+        property int progressUsers: 0
+        property real position: 0
+        property int index: -1
+        property real anchor: 0
+        property real anchorWall: 0
+        property real anchorRate: 0
+        property int revision: 0
+        property real readStarted: 0
+        property real lastSample: -1
+        property bool confirmed: false
+
+        function currentTime() {
+            return anchor + Math.max(0, Date.now() - anchorWall) * anchorRate / 1000;
+        }
+
+        function setPosition(at, rate = speed) {
+            anchor = Number.isFinite(at) && at >= 0 ? at : 0;
+            anchorWall = Date.now();
+            anchorRate = Number.isFinite(rate) && rate > 0 ? rate : 0;
+            update(anchor);
+        }
+
+        function update(at = currentTime()) {
+            stop();
+            position = at;
+            // Upper bound: a cue becomes current at its exact timestamp.
+            let lo = 0, hi = lines?.length ?? 0;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (lines[mid].t <= position)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            index = lo - 1;
+            if (!player || !anchorRate)
+                return;
+            // With the popout closed only wake at the next line boundary.
+            const next = lines?.[lo]?.t ?? Infinity;
+            const delay = Math.min(progressUsers ? 80 : Infinity, (next - position) * 1000 / anchorRate);
+            if (Number.isFinite(delay)) {
+                interval = Math.max(1, Math.min(2147483647, Math.ceil(delay)));
+                start();
+            }
+        }
+
+        function invalidateReads() {
+            ++revision;
+            readStarted = 0;
+            lastSample = -1;
+            confirmed = false;
+        }
+
+        function reset(at, readNow = true) {
+            invalidateReads();
+            setPosition(at);
+            if (readNow)
+                Qt.callLater(checkPosition);
+        }
+
+        // DMSService only transports this Properties.Get to the selected player's
+        // session bus name. The result is MPRIS Position in microseconds.
+        function checkPosition() {
+            if (!busName || (readStarted && Date.now() - readStarted < 1500))
+                return;
+            const token = ++revision;
+            readStarted = Date.now();
+            DMSService.dbusGetProperty("session", busName, "/org/mpris/MediaPlayer2",
+                "org.mpris.MediaPlayer2.Player", "Position", response => {
+                    if (!lyricClock || token !== revision || !busName)
+                        return;
+                    const elapsed = Date.now() - readStarted;
+                    readStarted = 0;
+                    if (response?.error || response?.result?.value == null || elapsed < 0 || elapsed > 1000)
+                        return;
+                    const at = Number(response.result.value) / 1e6;
+                    if (!Number.isFinite(at) || at < 0 || (root.seekDuration > 0 && at > root.seekDuration))
+                        return;
+                    applySample(at);
+                });
+        }
+
+        function applySample(at) {
+            const previous = lastSample;
+            lastSample = at;
+            // A first read after a track change can still describe the old track.
+            // Once established, follow silent seeks even when buffering at the target.
+            if (!confirmed && speed > 0 && Math.abs(at - currentTime()) > 1
+                    && (previous < 0 || at <= previous || at - previous > speed + 0.5))
+                return;
+            confirmed = true;
+            setPosition(at, at === previous ? 0 : speed);
+        }
+
+        onPlayerChanged: reset(player?.position ?? 0)
+        onBusNameChanged: {
+            invalidateReads();
+            Qt.callLater(checkPosition);
+        }
+        onLinesChanged: {
+            invalidateReads();
+            update();
+            Qt.callLater(checkPosition);
+        }
+        onProgressUsersChanged: update()
+        onSpeedChanged: reset(currentTime())
+        onTriggered: update()
+    }
+
+    Connections {
+        target: lyricClock.player
+        function onPositionChanged() {
+            // DMS also emits synthetic position ticks, sometimes once per animation frame.
+            if (!MprisController.refreshingPosition)
+                lyricClock.reset(lyricClock.player.position, false);
+        }
+        function onTrackChanged() { lyricClock.reset(0); }
+    }
+
+    // Some players never emit Seeked, including while paused.
+    Timer {
+        objectName: "lyricPositionCheck"
+        interval: root.playing ? 300 : 1200
+        repeat: true
+        running: !!lyricClock.busName
+        onTriggered: lyricClock.checkPosition()
+    }
+
     // Leave time to read a short cue before the next transition, including at faster playback rates.
     function cueDurationMs(index) {
         const seconds = lyricLines?.[index + 1]?.t - lyricLines?.[index]?.t;
-        return seconds > 0 ? seconds * 1000 / (lyrics?.rate > 0 ? lyrics.rate : 1) : Infinity;
+        return seconds > 0 ? seconds * 1000 / (lyricClock.speed > 0 ? lyricClock.speed : 1) : Infinity;
     }
 
     function originalLineText(line, synced) {
@@ -185,7 +377,7 @@ PluginComponent {
         if (!translationLines)
             return;
         for (const line of translationLines) {
-            const text = originalLineText(line, lyrics.synced);
+            const text = originalLineText(line, timedLyrics);
             if (hasForeignText(text))
                 translationQueue.add(text);
         }
@@ -195,7 +387,7 @@ PluginComponent {
     function translateNext() {
         if (!translationLines || activeTranslation || !translationQueue.size)
             return;
-        const current = lyrics.synced ? originalLineText(translationLines[lyrics.activeIndex], true) : "";
+        const current = timedLyrics ? originalLineText(translationLines[activeLine], true) : "";
         const text = translationQueue.has(current) ? current : translationQueue.values().next().value;
         translationQueue.delete(text);
         activeTranslation = translationProcess.createObject(root, {sourceText: text});
@@ -268,18 +460,23 @@ PluginComponent {
         readonly property bool highlighted: lineIndex === activeLine
         readonly property LyricStyle lineStyle: highlighted ? root.currentStyle
             : lineIndex < activeLine ? root.playedStyle : root.upcomingStyle
-        readonly property var cue: root.lyrics?.synced ? root.lyrics.lines?.[lineIndex] : null
-        readonly property bool seekable: root.playerAvailable && !!root.lyrics?.canSeekLines
-            && root.lyrics.player === root.activePlayer && !root.lyrics.settling
-            && Number.isFinite(cue?.t) && cue.t >= 0 && !!cue.x?.trim()
+        readonly property var cue: root.timedLyrics ? root.lyricLines?.[lineIndex] : null
+        readonly property bool seekable: root.canSeekLines && Number.isFinite(cue?.t) && cue.t >= 0 && !!cue.x?.trim()
         readonly property bool hovered: seekable && hover.hovered
 
         function playFromLine() {
             if (!seekable)
                 return;
             const player = root.activePlayer;
-            if (!root.lyrics.seekToLine(lineIndex))
-                return;
+            const duration = root.lyrics.synced ? root.lyrics.duration : root.seekDuration;
+            const target = Math.max(0.1, Math.min(cue.t, duration * 0.99));
+            if (root.lyrics.synced) {
+                if (!root.lyrics.seekToLine(lineIndex))
+                    return;
+            } else {
+                player.position = target;
+            }
+            lyricClock.reset(target, false);
             played();
             if (!player.isPlaying && player.canPlay)
                 player.play();
@@ -983,13 +1180,11 @@ PluginComponent {
         required property bool showing
         signal seeked()
         readonly property var player: root.activePlayer
-        readonly property real duration: player?.positionSupported && player.lengthSupported
-            && Number.isFinite(player.length) && player.length > 0 ? player.length : 0
 
         // Include the spacing above and below the thin track in the drag target.
         width: parent.width
         height: Math.max(24, 2 * Theme.spacingS + 8)
-        active: showing && duration > 0
+        active: showing && root.seekDuration > 0
 
         // DSeekbar holds a pending position until release. Drop the grab and preview on track changes.
         function discardSeek() {
@@ -1019,7 +1214,10 @@ PluginComponent {
             Widgets.DSeekbar {
                 id: seekbar
                 activePlayer: progress.player
-                stableLength: progress.duration
+                stableLength: root.seekDuration
+                Component.onCompleted: ++lyricClock.progressUsers
+                Component.onDestruction: --lyricClock.progressUsers
+                value: isSeeking && seekPreviewRatio >= 0 ? seekPreviewRatio : ratioForPosition(lyricClock.position)
                 enabled: !!activePlayer?.canSeek
                 Accessible.name: "播放进度"
                 showHandle: canSeek
@@ -1028,7 +1226,14 @@ PluginComponent {
                 handleDragHeight: 16
                 handleGap: 3
                 waveLineWidth: 3
-                onCommittedSeekRatioChanged: if (committedSeekRatio >= 0) progress.seeked()
+                onCommittedSeekRatioChanged: {
+                    if (committedSeekRatio >= 0) {
+                        // DSeekbar normally holds the preview until Quickshell catches up,
+                        // which may never happen on a player that omits Seeked.
+                        lyricClock.reset(Math.max(0.1, committedSeekRatio * stableLength), false);
+                        progress.seeked();
+                    }
+                }
 
                 function formatTime(seconds) {
                     return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
@@ -1227,7 +1432,7 @@ PluginComponent {
                 PlaybackProgress {
                     id: progressStrip
                     showing: popoutSurface.showing
-                    onSeeked: if (root.lyrics?.synced) transcript.resetFollowing()
+                    onSeeked: if (root.timedLyrics) transcript.resetFollowing()
                 }
 
                 StyledText {
@@ -1251,7 +1456,7 @@ PluginComponent {
                     spacing: (root.translateLyrics ? Theme.spacingM : Theme.spacingS) - 2 * Theme.spacingXXS
                     model: root.lyricLines || []
                     // Reserve enough space below the final cue to reach the same center as earlier cues.
-                    bottomMargin: root.lyrics?.synced && scrollable ? height - popupCenterY : 0
+                    bottomMargin: root.timedLyrics && scrollable ? height - popupCenterY : 0
                     currentIndex: -1
                     cacheBuffer: 0
                     boundsBehavior: Flickable.StopAtBounds
@@ -1298,7 +1503,7 @@ PluginComponent {
 
                     function followCurrent() {
                         // A seek can queue this call just before the popout loader detaches the view.
-                        if (!Window.window || !showing || browsing || moving || hold.pressed || !count || height <= 0 || !root.lyrics?.synced)
+                        if (!Window.window || !showing || browsing || moving || hold.pressed || !count || height <= 0 || !root.timedLyrics)
                             return;
                         const index = Math.max(0, activeLine);
                         if (index >= count)
@@ -1363,7 +1568,7 @@ PluginComponent {
                     onMovementStarted: {
                         scroll.stop();
                         resumeTimer.stop();
-                        browsing = !!root.lyrics?.synced;
+                        browsing = root.timedLyrics;
                     }
                     onMovementEnded: {
                         if (browsing && !hold.pressed)
@@ -1417,7 +1622,7 @@ PluginComponent {
                         lineIndex: index
                         activeLine: transcript.activeLine
                         width: transcript.width
-                        originalText: root.originalLineText(modelData, root.lyrics?.synced)
+                        originalText: root.originalLineText(modelData, root.timedLyrics)
                         // Save the visible positions before the new font sizes reflow the column.
                         // Interpolate the difference without asking ListView to rewrap on every frame.
                         property real oldCenter: 0

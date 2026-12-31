@@ -97,6 +97,9 @@ Item {
             AudioService.outputs = [AudioService.output, headphones];
             AudioService.selections = 0;
             LyricsService.allowed = true;
+            DMSService.isConnected = false;
+            DMSService.reads = [];
+            player.dbusName = "";
             ProcessLog.starts = 0;
             ProcessLog.failToStart = false;
             player.trackTitle = "测试曲目";
@@ -104,6 +107,7 @@ Item {
             player.canPlay = player.canSeek = true;
             player.lengthSupported = player.positionSupported = true;
             player.length = 180;
+            player.rate = 1;
             player.position = player.playCalls = 0;
             player.skipped = 0;
             secondPlayer.skipped = 0;
@@ -113,6 +117,7 @@ Item {
             secondPlayer.identity = "浏览器";
             player.isPlaying = player.canGoPrevious = player.canTogglePlaying = player.canGoNext = true;
             MprisController.activePlayer = player;
+            player.positionChanged();
             MprisController.availablePlayers = [player, secondPlayer];
             MprisController.selections = 0;
             Theme.windowRadius = 24;
@@ -120,7 +125,7 @@ Item {
             popup.width = widget.popoutWidth - 32;
             TrackArtService.ready = true;
             TrackArtService.resolvedArtUrl = "";
-            LyricsService.controller = {synced: true, activeIndex: 0, lines: [{x: "测试"}]};
+            LyricsService.controller = {player, synced: true, lines: [{t: 0, x: "测试"}]};
             tryCompare(view, "count", 1);
             verify(waitForPolish(popup.Window.window));
         }
@@ -137,6 +142,468 @@ Item {
             tryCompare(view, "count", lines.length);
             verify(waitForPolish(popup.Window.window));
             return controller;
+        }
+
+        function loadEmbeddedLyrics(text) {
+            // With no searchable metadata DMS falls back to the player's xesam:asText.
+            const controller = createTemporaryObject(controllerFactory, widget);
+            controller.embeddedText = text;
+            controller.enabled = true;
+            controller.request();
+            compare(controller.state, "ready");
+            verify(!controller.synced && !controller.canSeekLines);
+            LyricsService.controller = controller;
+            verify(waitForPolish(popup.Window.window));
+            return controller;
+        }
+
+        function test_embeddedLrc() {
+            player.isPlaying = false;
+            player.position = 29.45;
+            const controller = loadEmbeddedLyrics("[00:00.00]开头\r\n[00:29.46]テスト\r\n[01:03.50]第三行");
+            compare(view.count, 3);
+            compare(widget.displayText, "开头");
+            checkPopupLine(view.itemAtIndex(1), "テスト");
+            player.position = 29.46;
+            compare(widget.activeLine, 1);
+            compare(horizontalLabel.text, "テスト");
+            compare(verticalLabel.text, "テスト");
+            const last = view.itemAtIndex(2);
+            mouseMove(last, 10, 8);
+            tryCompare(last, "color", Theme.onSurface_12);
+            mouseClick(last);
+            compare(player.position, 63.5);
+            compare(player.playCalls, 1);
+            verify(last.highlighted);
+            mouseClick(view.itemAtIndex(1));
+            compare(player.position, 29.46);
+            compare(widget.activeLine, 1);
+            mouseClick(view.itemAtIndex(0));
+            compare(player.position, 0.1);
+            // Keep the shared controller and its original text intact for DMS.
+            verify(!controller.synced && !controller.canSeekLines);
+            compare(controller.lines.length, 0);
+            compare(controller.plainLines[2], "[01:03.50]第三行");
+            compare(ProcessLog.starts, 0);
+        }
+
+        function test_embeddedLrcClock() {
+            player.isPlaying = false;
+            const controller = loadEmbeddedLyrics("[00:00.12]第一行\n[00:00.48]第二行\n[00:12]第三行");
+            compare(widget.activeLine, -1);
+            wait(160);
+            compare(widget.activeLine, -1);
+            player.isPlaying = true;
+            tryCompare(widget, "activeLine", 0, 1000);
+            compare(widget.displayText, "第一行");
+            tryCompare(widget, "activeLine", 1, 1000);
+            player.position = 16;
+            compare(widget.activeLine, 2);
+            player.position = 3;
+            compare(widget.activeLine, 1);
+            controller.receive(controller.serial, {result: {
+                found: true, synced: [{t: 0, x: "提供方"}], plain: "[00:02]另一行"
+            }}, false, null);
+            tryCompare(view, "count", 1);
+            compare(widget.displayText, "提供方");
+            mouseClick(view.itemAtIndex(0));
+            compare(player.position, 0.1);
+        }
+
+        function test_embeddedLrcFollow() {
+            player.isPlaying = false;
+            player.position = 24;
+            const lines = Array.from({length: 60}, (_, i) =>
+                `[0${Math.floor(i / 30)}:${String(i * 2 % 60).padStart(2, "0")}.00]示例 ${i}`);
+            loadEmbeddedLyrics(lines.join("\n"));
+            tryVerify(() => centered(12));
+            mouseWheel(view, 30, 90, 0, -360);
+            tryVerify(() => view.browsing && !view.moving);
+            mouseClick(progress);
+            tryVerify(() => !view.browsing && centered(45));
+            compare(widget.displayText, "示例 45");
+            verify(!player.isPlaying);
+            player.position = 119;
+            tryVerify(() => centered(59));
+            player.position = 0;
+            tryVerify(firstAtTop);
+        }
+
+        function test_externalSeekAtTrackStart() {
+            const controller = loadTimedLyrics(Array.from({length: 60}, (_, i) => ({t: 3 * i, x: "测试行 " + i})));
+            // On a track switch within one player, DMS distrusts large initial positions.
+            controller.positionTrusted = false;
+            player.position = 0.4;
+            tryVerify(firstAtTop);
+            player.position = 63.5;
+            tryCompare(widget, "activeLine", 21, 500);
+            tryVerify(() => centered(21));
+            compare(horizontalLabel.text, "测试行 21");
+            compare(verticalLabel.text, "测试行 21");
+            compare(player.position, 63.5);
+            compare(player.playCalls, 0);
+            verify(!controller.positionTrusted);
+            player.position = 9.5;
+            tryCompare(widget, "activeLine", 3, 500);
+            controller.positionTrusted = true;
+            controller.reanchor();
+            controller.activeIndex = 7;
+            compare(widget.activeLine, 3);
+        }
+
+        function positionRead() {
+            const count = DMSService.reads.length;
+            const timer = findChild(widget, "lyricPositionCheck");
+            verify(timer.running);
+            timer.triggered();
+            compare(DMSService.reads.length, count + 1);
+            const read = DMSService.reads.pop();
+            compare(read.name, player.dbusName);
+            return read.callback;
+        }
+
+        function test_externalSeekBeforeLyricsReady() {
+            const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 30, x: "中间"}]);
+            controller.positionTrusted = false;
+            controller.settling = true;
+            player.position = 38;
+            controller.settling = false;
+            // A position notification while lyrics load must survive the source change.
+            compare(widget.activeLine, 1);
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            positionRead()({result: {value: 38000000}});
+            compare(widget.activeLine, 1);
+            compare(player.position, 38);
+            verify(!controller.positionTrusted);
+        }
+
+        function test_externalSeekWithoutNotification() {
+            loadEmbeddedLyrics("[00:00]开头\n[00:30]中间\n[01:00]最后");
+            player.position = 1;
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            positionRead()({result: {value: 64000000}});
+            compare(widget.activeLine, 0);
+            positionRead()({result: {value: 64250000}});
+            compare(widget.displayText, "最后");
+            compare(player.position, 1);
+            fuzzyCompare(seekbar.value, 64.25 / 180, 0.001);
+            for (let i = 0; i < 60; i++)
+                MprisController.refreshPosition(player);
+            compare(DMSService.reads.length, 0);
+            compare(player.playCalls, 0);
+            const delayed = positionRead();
+            compare(widget.activeLine, 2);
+            player.position = 31;
+            delayed({result: {value: 64500000}});
+            compare(widget.activeLine, 1);
+            fuzzyCompare(seekbar.value, 31 / 180, 0.001);
+            const paused = positionRead();
+            player.isPlaying = false;
+            paused({result: {value: 65000000}});
+            verify(findChild(widget, "lyricPositionCheck").running);
+            compare(DMSService.reads.length, 0);
+            compare(widget.activeLine, 1);
+            compare(player.playCalls, 0);
+        }
+
+        function test_externalSeekProviderWithoutNotification() {
+            const controller = loadTimedLyrics([{t: 0, x: "首句"}, {t: 40, x: "末句"}]);
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            verify(controller.positionTrusted);
+            positionRead()({result: {value: 47500000}});
+            compare(widget.activeLine, 0);
+            positionRead()({result: {value: 47800000}});
+            compare(widget.displayText, "末句");
+            compare(controller.activeIndex, 0);
+            compare(player.position, 0);
+            player.position = 14;
+            tryCompare(widget, "activeLine", 0);
+            positionRead()({result: {value: 14100000}});
+            positionRead()({result: {value: 120850000}});
+            compare(widget.activeLine, 1);
+            fuzzyCompare(seekbar.value * 180, 120.85, 0.01);
+            controller.activeIndex = 0;
+            controller.positionTrusted = false;
+            controller.reanchor();
+            compare(widget.activeLine, 1);
+            positionRead()({result: {value: 13850000}});
+            compare(widget.activeLine, 0);
+            fuzzyCompare(seekbar.value * 180, 13.85, 0.01);
+            compare(player.position, 14);
+            compare(player.playCalls, 0);
+        }
+
+        function test_externalSeekStaleSamples() {
+            const controller = loadEmbeddedLyrics("[00:00]旧开头\n[00:30]旧末行");
+            player.position = 5;
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            positionRead()({error: "offline"});
+            for (const value of [-1, NaN, 999000000, 65000000, 65000000])
+                positionRead()({result: {value}});
+            compare(widget.activeLine, 0);
+            const delayed = positionRead();
+            player.trackChanged();
+            controller.plainLines = ["[00:00]新开头", "[00:10]新末行"];
+            delayed({result: {value: 65250000}});
+            compare(widget.displayText, "新开头");
+            positionRead()({result: {value: 65500000}});
+            compare(widget.displayText, "新开头");
+            controller.plainLines = ["纯文本"];
+            // The visible seek bar still needs position even without timed lyrics.
+            verify(findChild(widget, "lyricPositionCheck").running);
+            popup.active = false;
+            try {
+                verify(!findChild(widget, "lyricPositionCheck").running);
+            } finally {
+                popup.active = true;
+            }
+            compare(DMSService.reads.length, 0);
+            compare(widget.displayText, "纯文本");
+        }
+
+        function test_externalSeekBuffering() {
+            loadEmbeddedLyrics("[00:00]开头\n[00:30.90]中间\n[02:00]最后");
+            player.position = 42;
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            positionRead()({result: {value: 42200000}});
+            // The player jumps, keeps reporting Playing and buffers at exactly
+            // the new position without sending Seeked or PropertiesChanged.
+            for (const value of [136622000, 136622000, 30778000, 30778000]) {
+                positionRead()({result: {value}});
+                fuzzyCompare(seekbar.value * 180, value / 1e6, 0.01);
+            }
+            wait(180);
+            compare(widget.activeLine, 0);
+            fuzzyCompare(seekbar.value * 180, 30.778, 0.01);
+            compare(player.position, 42);
+            compare(player.playCalls, 0);
+        }
+
+        function test_externalSeekSubsecond() {
+            loadEmbeddedLyrics("[00:00]开头\n[00:30.90]中间\n[02:00]最后");
+            player.position = 31.15;
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            compare(widget.activeLine, 1);
+            positionRead()({result: {value: 30500000}});
+            compare(widget.activeLine, 0);
+            fuzzyCompare(seekbar.value * 180, 30.5, 0.01);
+            positionRead()({result: {value: 30920000}});
+            compare(widget.activeLine, 1);
+            compare(horizontalLabel.text, "中间");
+            compare(verticalLabel.text, "中间");
+            compare(player.position, 31.15);
+        }
+
+        function test_externalSeekPaused() {
+            player.isPlaying = false;
+            player.position = 120;
+            loadEmbeddedLyrics("[00:00]开头\n[00:30]中间\n[01:00]最后");
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            positionRead()({result: {value: 35000000}});
+            compare(widget.activeLine, 1);
+            compare(seekbar.value, 35 / 180);
+            mousePress(progress, progress.width / 2, 2);
+            positionRead()({result: {value: 19000000}});
+            compare(widget.activeLine, 0);
+            compare(seekbar.value, 0.5);
+            compare(player.position, 120);
+            const delayed = positionRead();
+            mouseRelease(progress, progress.width / 2, 2);
+            delayed({result: {value: 19000000}});
+            compare(widget.activeLine, 2);
+            compare(player.position, 90);
+            // A fresh remote position takes precedence over the released drag preview.
+            positionRead()({result: {value: 22000000}});
+            compare(widget.activeLine, 0);
+            compare(seekbar.value, 22 / 180);
+            verify(!player.isPlaying);
+            compare(player.playCalls, 0);
+        }
+
+        function test_externalSeekNoLyrics() {
+            LyricsService.controller = null;
+            player.position = 43;
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            positionRead()({result: {value: 43000000}});
+            positionRead()({result: {value: 120000000}});
+            fuzzyCompare(seekbar.value * 180, 120, 0.01);
+            const delayed = positionRead();
+            const timer = findChild(widget, "lyricPositionCheck");
+            timer.triggered();
+            compare(DMSService.reads.length, 0); // Don't queue a second read while the player is busy.
+            secondPlayer.position = 55;
+            MprisController.activePlayer = secondPlayer;
+            delayed({result: {value: 120300000}});
+            compare(seekbar.value, 55 / 180);
+            verify(!timer.running);
+            compare(player.position, 43);
+            compare(secondPlayer.position, 55);
+        }
+
+        function test_externalSeekBarOnly() {
+            const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 50, x: "末行"}]);
+            popup.active = false;
+            try {
+                player.position = 44;
+                player.dbusName = "org.mpris.MediaPlayer2.fixture";
+                DMSService.isConnected = true;
+                positionRead()({result: {value: 44000000}});
+                positionRead()({result: {value: 88000000}});
+                compare(widget.activeLine, 1);
+                compare(controller.activeIndex, 0);
+                compare(horizontalLabel.text, "末行");
+                compare(verticalLabel.text, "末行");
+            } finally {
+                popup.active = true;
+            }
+            fuzzyCompare(seekbar.value * 180, 88, 0.1);
+            compare(player.position, 44);
+        }
+
+        function test_positionPolling() {
+            loadEmbeddedLyrics("[00:00]开头\n[01:00]最后");
+            player.position = 45;
+            player.dbusName = "org.mpris.MediaPlayer2.fixture";
+            DMSService.isConnected = true;
+            // Let the real timer run, with no PositionChanged signal at all.
+            tryVerify(() => DMSService.reads.length === 1, 600);
+            DMSService.reads.pop().callback({result: {value: 45000000}});
+            tryVerify(() => DMSService.reads.length === 1, 600);
+            DMSService.reads.pop().callback({result: {value: 136622000}});
+            compare(widget.activeLine, 1);
+            fuzzyCompare(seekbar.value * 180, 136.622, 0.01);
+            const old = positionRead();
+            DMSService.isConnected = false;
+            old({result: {value: 4000000}});
+            compare(widget.activeLine, 1);
+            verify(!findChild(widget, "lyricPositionCheck").running);
+            compare(player.position, 45);
+        }
+
+        function test_clockRateAndPause() {
+            const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 42.6, x: "第二句"}, {t: 43.4, x: "第三句"}]);
+            player.position = 42;
+            player.rate = 2;
+            tryCompare(widget, "activeLine", 1, 450);
+            player.isPlaying = false;
+            const paused = seekbar.value;
+            wait(200);
+            compare(seekbar.value, paused);
+            compare(widget.activeLine, 1);
+            controller.activeIndex = 0;
+            player.isPlaying = true;
+            tryCompare(widget, "activeLine", 2, 550);
+            compare(player.position, 42);
+        }
+
+        function test_embeddedLrcFormat() {
+            player.isPlaying = false;
+            loadEmbeddedLyrics("\uFEFF[ti:示例]\n[ar:测试]\n\n[00:30][0:02.5]重复\n[00:12.345]原文\n[00:12.345]译文\n[offset:+100]");
+            compare(view.count, 3);
+            compare(widget.activeLine, -1);
+            checkPopupLine(view.itemAtIndex(0), "重复");
+            checkPopupLine(view.itemAtIndex(1), "原文 / 译文");
+            checkPopupLine(view.itemAtIndex(2), "重复");
+            for (const [index, seconds] of [2.4, 12.245, 29.9].entries()) {
+                mouseClick(view.itemAtIndex(index));
+                compare(player.position, seconds);
+                compare(widget.activeLine, index);
+            }
+        }
+
+        function test_embeddedPlainText() {
+            for (const text of ["纯文本", "[00:65.00]无效秒数", "[00:10]只有一行带时间\n普通行", "[ar:正文]", "[00:00.00]"]) {
+                loadEmbeddedLyrics(text);
+                compare(widget.activeLine, -1);
+                compare(widget.displayText, text.split("\n")[0]);
+                const first = view.itemAtIndex(0);
+                verify(!first.seekable);
+                mouseClick(first);
+                compare(player.position, 0);
+            }
+        }
+
+        function test_embeddedLrcSeekGuards() {
+            player.isPlaying = false;
+            player.canSeek = false;
+            player.position = 5;
+            const controller = loadEmbeddedLyrics("[00:02]第一行\n[00:17]第二行");
+            compare(widget.displayText, "第一行");
+            const row = view.itemAtIndex(1);
+            verify(!row.seekable);
+            mouseClick(row);
+            player.canSeek = true;
+            for (const flag of ["settling", "refreshPending"]) {
+                controller[flag] = true;
+                verify(!row.seekable);
+                mouseClick(row);
+                controller[flag] = false;
+            }
+            player.length = 0;
+            verify(!row.seekable);
+            player.length = 180;
+            for (const flag of ["positionSupported", "lengthSupported"]) {
+                player[flag] = false;
+                verify(!row.seekable);
+                player[flag] = true;
+            }
+            verify(row.seekable);
+            mousePress(row);
+            MprisController.activePlayer = secondPlayer;
+            mouseRelease(row);
+            compare(player.position, 5);
+            compare(player.playCalls, 0);
+            compare(secondPlayer.position, 0);
+            compare(secondPlayer.playCalls, 0);
+        }
+
+        function test_embeddedLrcReplaced() {
+            const controller = loadEmbeddedLyrics("[00:00]旧行\n[00:10]下一行");
+            const row = view.itemAtIndex(1);
+            const point = row.mapToItem(view, 10, 8);
+            mousePress(view, point.x, point.y);
+            controller.plainLines = ["[00:00]新行", "[00:20]下一行"];
+            verify(waitForPolish(popup.Window.window));
+            mouseRelease(view, point.x, point.y);
+            compare(player.position, 0);
+            compare(widget.displayText, "新行");
+            controller.plainLines = ["正文"];
+            compare(widget.activeLine, -1);
+            compare(widget.displayText, "正文");
+            player.position = 30;
+            compare(widget.activeLine, -1);
+            controller.plainLines = ["[00:00]开始", "[00:20]结束"];
+            compare(widget.displayText, "结束");
+            LyricsService.controller = null;
+            compare(widget.activeLine, -1);
+            compare(widget.displayText, player.trackTitle);
+        }
+
+        function test_embeddedLrcTranslation() {
+            player.position = 22;
+            const controller = loadEmbeddedLyrics("[00:00]First\n[00:20]Second");
+            PluginService.saved = {translateLyrics: true};
+            expectRequest("Second").finish('[[["第二行"]]]');
+            compare(widget.displayText, "第二行");
+            const previous = expectRequest("First");
+            controller.plainLines = ["[00:01.00]New"];
+            verify(!previous.running);
+            previous.finish('[[["旧翻译"]]]');
+            expectRequest("New").finish('[[["新翻译"]]]');
+            tryCompare(view, "count", 1);
+            compare(widget.displayText, "新翻译");
+            verify(waitForPolish(popup.Window.window));
+            checkPopupLine(view.itemAtIndex(0), "新翻译", "New");
+            mouseClick(view.itemAtIndex(0).children[1]);
+            compare(player.position, 1);
         }
 
         function test_playFromLine() {
@@ -198,7 +665,8 @@ Item {
             compare(seekbar.value, 0.25);
             player.isPlaying = false;
             player.length = 90;
-            compare(seekbar.value, 0.5);
+            // The clock can advance a few milliseconds between the seek and pause.
+            fuzzyCompare(seekbar.value * 90, 45, 0.02);
             for (const width of [388, 290]) {
                 popup.width = width;
                 verify(waitForPolish(popup.Window.window));
@@ -384,16 +852,16 @@ Item {
         function test_currentLyricChangesDuringTap() {
             player.isPlaying = false;
             const controller = loadTimedLyrics(Array.from({length: 60}, (_, i) => ({t: 2 * i, x: "测试行 " + i})));
-            controller.activeIndex = 30;
+            player.position = controller.lines[30].t;
             tryVerify(() => centered(30));
             const row = view.itemAtIndex(30);
             const before = view.contentY;
             mousePress(row);
-            controller.activeIndex = 31;
+            player.position = controller.lines[31].t + 0.5;
             wait(400);
             compare(view.contentY, before);
             mouseRelease(row);
-            compare(player.position, 0);
+            compare(player.position, 62.5);
             tryVerify(() => centered(31));
             mouseClick(view.itemAtIndex(31));
             compare(player.position, 62);
@@ -466,7 +934,7 @@ Item {
             compare(view.itemAtIndex(31).children[0].font.pixelSize, Theme.fontSizeMedium);
             const start = view.contentY;
             player.isPlaying = true;
-            tryCompare(controller, "activeIndex", 33);
+            tryCompare(widget, "activeLine", 33);
             player.isPlaying = false;
             tryVerify(() => view.contentY > start && !centered(33));
             tryVerify(() => centered(33));
@@ -524,7 +992,7 @@ Item {
             tryVerify(firstAtTop);
             verify(view.moveDuration(2) < view.moveDuration(1));
             const start = view.contentY;
-            controller.activeIndex = 1;
+            player.position = controller.lines[1].t;
             tryVerify(() => view.focusProgress > 0 && view.focusProgress < 1);
             compare(view.contentY, start);
             const current = view.itemAtIndex(1);
@@ -535,7 +1003,7 @@ Item {
             compare(current.scale, 1);
             compare(current.opacity, 1);
             Theme.reduceMotion = false;
-            controller.activeIndex = 18;
+            player.position = controller.lines[18].t;
             tryVerify(() => centered(18), 150);
             const edge = Array.from(view.contentItem.children).find(row => row.lineIndex >= 0
                 && row.y < view.contentY + 30 && row.y + row.height > view.contentY);
@@ -551,13 +1019,13 @@ Item {
             const controller = loadTimedLyrics(Array.from({length: 30}, (_, i) => ({
                 t: i * 5, x: i === 13 ? "换行测试".repeat(5) : "短句 " + i
             })));
-            controller.activeIndex = 12;
+            player.position = controller.lines[12].t;
             tryVerify(() => centered(12));
             for (const index of [13, 14]) {
                 const row = view.itemAtIndex(index);
                 const centerY = () => row.mapToItem(popup, 0, row.height / 2).y;
                 const before = centerY();
-                controller.activeIndex = index;
+                player.position = controller.lines[index].t;
                 tryVerify(() => view.focusProgress > 0 && view.focusProgress < 0.8);
                 compare(row.children[0].lineCount, index === 13 ? 2 : 1);
                 // The line should advance from its old position even when the preceding row loses a line.
@@ -614,9 +1082,9 @@ Item {
             popup.width = 388;
             verify(waitForPolish(popup.Window.window));
             tryVerify(() => centered(32));
-            controller.activeIndex = 33;
+            player.position = controller.lines[33].t;
             wait(80);
-            controller.activeIndex = 30;
+            player.position = controller.lines[30].t;
             tryVerify(() => centered(30));
             compare(ProcessLog.starts, 1);
         }
@@ -626,9 +1094,9 @@ Item {
             player.isPlaying = false;
             const lines = Array.from({length: 60}, (_, i) => ({t: i * 2, x: "歌词 " + i}));
             const controller = loadTimedLyrics(lines);
-            controller.activeIndex = 20;
+            player.position = controller.lines[20].t;
             tryVerify(() => centered(20));
-            controller.activeIndex = 21;
+            player.position = controller.lines[21].t;
             tryVerify(() => centered(21), 100);
             mouseWheel(view, 40, 90, 0, -240);
             tryVerify(() => view.browsing);
@@ -637,7 +1105,8 @@ Item {
             mouseWheel(view, 40, 90, 0, -240);
             tryVerify(() => !view.moving && view.contentY > view.originY);
             verify(!view.browsing && !followButton.visible);
-            LyricsService.controller = {synced: true, activeIndex: 40, lines};
+            player.position = lines[40].t;
+            LyricsService.controller = {player, synced: true, lines};
             tryVerify(() => centered(40));
         }
 
@@ -786,7 +1255,8 @@ Item {
                 currentLyricStyle: {size: 0, color: "invalid", family: "Missing font 123456"},
                 upcomingLyricStyle: {size: 500, color: {}, family: 100}
             };
-            LyricsService.controller = {synced: true, activeIndex: 1, lines: [{x: "甲"}, {x: "乙"}, {x: "丙"}]};
+            player.position = 10;
+            loadTimedLyrics([{t: 0, x: "甲"}, {t: 10, x: "乙"}, {t: 20, x: "丙"}]);
             tryCompare(view, "count", 3);
             verify(waitForPolish(popup.Window.window));
             const oldSize = Theme.fontSizeLarge;
@@ -809,7 +1279,8 @@ Item {
             const editor = findChild(settings, "lyricStyleEditor");
             const group = findChild(editor, "lyricStates");
             const preview = findChild(editor, "lyricPreview");
-            LyricsService.controller = {synced: true, activeIndex: 1, lines: [{x: "甲"}, {x: "乙"}, {x: "丙"}]};
+            player.position = 10;
+            loadTimedLyrics([{t: 0, x: "甲"}, {t: 10, x: "乙"}, {t: 20, x: "丙"}]);
             tryCompare(view, "count", 3);
             verify(waitForPolish(popup.Window.window));
             PluginService.writes = 0;
@@ -1411,7 +1882,7 @@ Item {
             const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 30, x: next}]);
             const startWidth = horizontalViewport.width;
             const startHeight = verticalViewport.height;
-            controller.activeIndex = 1;
+            player.position = controller.lines[1].t;
             compare(horizontalLabel.text, next);
             compare(verticalLabel.text, horizontalLabel.text);
             if (data.effect !== "none") {
@@ -1483,16 +1954,16 @@ Item {
                 player.isPlaying = true;
                 last = effect;
             }
-            controller.activeIndex = 8;
+            player.position = controller.lines[8].t;
             compare(horizontalBlock.progress, 1);
             Theme.reduceMotion = true;
-            controller.activeIndex = 9;
+            player.position = controller.lines[9].t;
             compare(verticalBlock.progress, 1);
             compare(widget.transitionEffect, last);
             Theme.reduceMotion = false;
-            controller.activeIndex = 10;
+            player.position = controller.lines[10].t;
             verify(widget.transitionEffect !== last && horizontalBlock.progress < 1);
-            controller.activeIndex = 11;
+            player.position = controller.lines[11].t;
             compare(horizontalBlock.progress, 1);
             compare(verticalBlock.progress, 1);
             compare(PluginService.saved.barLyricEffect, "random");
@@ -1501,23 +1972,23 @@ Item {
 
         function test_barTransitionInterrupted() {
             const controller = loadTimedLyrics(Array.from({length: 10}, (_, i) => ({t: i * 10, x: "换句 " + i})));
-            controller.activeIndex = 1;
+            player.position = controller.lines[1].t;
             verify(horizontalBlock.progress < 1);
-            controller.activeIndex = 2;
+            player.position = controller.lines[2].t;
             compare(horizontalLabel.text, "换句 2");
             compare(horizontalBlock.progress, 1);
-            controller.activeIndex = 3;
+            player.position = controller.lines[3].t;
             verify(horizontalBlock.progress < 1);
             PluginService.saved = {barLyricEffect: "slide"};
             compare(horizontalBlock.progress, 1);
-            controller.activeIndex = 4;
+            player.position = controller.lines[4].t;
             verify(horizontalBlock.progress < 1);
             Theme.reduceMotion = true;
             compare(horizontalBlock.progress, 1);
-            controller.activeIndex = 5;
+            player.position = controller.lines[5].t;
             compare(horizontalBlock.progress, 1);
             Theme.reduceMotion = false;
-            controller.activeIndex = 9;
+            player.position = controller.lines[9].t;
             compare(horizontalBlock.progress, 1);
             LyricsService.controller = {pending: true, plainLines: []};
             compare(horizontalLabel.text, "Loading lyrics…");
@@ -1541,7 +2012,7 @@ Item {
             tryCompare(frame, "offset", frame.overflow);
             compare(horizontalWaveform.width, 80);
             compare(verticalLabel.x, 0);
-            controller.activeIndex = 1;
+            player.position = controller.lines[1].t;
             tryCompare(frame, "offset", 0);
             compare(horizontalBlock.progress, 1);
             Theme.reduceMotion = true;
@@ -1549,7 +2020,7 @@ Item {
             Theme.reduceMotion = false;
             PluginService.savePluginData(widget.pluginId, "scrollLongLyrics", false);
             verify(horizontalLabel.truncated && frame.overflow === 0);
-            controller.activeIndex = 2;
+            player.position = controller.lines[2].t;
             compare(horizontalLabel.text, "短句");
             verify(!horizontalLabel.truncated);
             compare(frame.offset, 0);
@@ -1864,8 +2335,8 @@ Item {
             compare(toggle.value, false);
             LyricsService.controller = {
                 synced: true,
-                activeIndex: 0,
-                lines: [{x: "Hello world"}, {x: "你好"}, {x: "こんにちは"}, {x: "… 123 🎵"}]
+                player,
+                lines: [{t: 0, x: "Hello world"}, {t: 10, x: "你好"}, {t: 20, x: "こんにちは"}, {t: 30, x: "… 123 🎵"}]
             };
             verify(waitForPolish(popup.Window.window));
             compare(ProcessLog.starts, 0);
@@ -1898,7 +2369,7 @@ Item {
                 PluginService.saved = {translateLyrics: true};
                 expectRequest("First").finish('[[["第一句"]]]');
                 expectRequest("Second").finish('[[["第二句"]]]');
-                controller.activeIndex = 1;
+                player.position = controller.lines[1].t;
                 compare(horizontalLabel.text, "第二句");
                 compare(verticalLabel.text, "第二句");
             } finally {
@@ -1915,7 +2386,7 @@ Item {
             const controller = loadTimedLyrics([
                 {t: 1, x: "First"}, {t: 12, x: "Repeated"}, {t: 23, x: "Last"}, {t: 34, x: "Repeated"}
             ]);
-            controller.activeIndex = 1;
+            player.position = controller.lines[1].t;
             PluginService.saved = {translateLyrics: true};
             const first = expectRequest("Repeated");
             mouseClick(view.itemAtIndex(2));
@@ -2087,8 +2558,8 @@ Item {
         function test_layout(data) {
             popup.width = data.width;
             Theme.windowRadius = data.radius;
-            const lines = Array.from({length: data.count}, (_, i) => ({x: ("测试文本 " + i + " ").repeat(9)}));
-            LyricsService.controller = {synced: true, activeIndex: 0, lines: lines};
+            const lines = Array.from({length: data.count}, (_, i) => ({t: i * 3, x: ("测试文本 " + i + " ").repeat(9)}));
+            LyricsService.controller = {player, synced: true, lines};
             tryCompare(view, "count", data.count);
             verify(waitForPolish(popup.Window.window));
             if (view.contentHeight > view.height) {
@@ -2208,7 +2679,8 @@ Item {
         }
 
         function test_lyricsAndFallback() {
-            LyricsService.controller = {synced: true, activeIndex: 1, lines: [{x: "第一行"}, {x: "第二行\n翻译"}]};
+            player.position = 10;
+            loadTimedLyrics([{t: 0, x: "第一行"}, {t: 10, x: "第二行\n翻译"}]);
             compare(widget.displayText, "第二行 / 翻译");
             LyricsService.controller = {synced: false, plainLines: ["", "  非同步歌词  "]};
             compare(widget.displayText, "非同步歌词");
