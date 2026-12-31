@@ -56,6 +56,8 @@ Item {
         readonly property var artistLabel: trackInfo?.children[1]
         readonly property var transport: header?.children[2]
         readonly property var buttons: transport?.children
+        readonly property var progress: column?.children[1]
+        readonly property var seekbar: progress?.item
         readonly property var emptyLabel: column?.children[column.children.length - 2]
         readonly property var view: column?.children[column.children.length - 1]
 
@@ -72,6 +74,7 @@ Item {
             widget.axis = null;
             widget.barConfig = null;
             widget.parentScreen = null;
+            MediaOptions.waveProgress = false;
             SettingsData.audioVisualizerEnabled = false;
             PluginService.saved = {};
             tryCompare(AudioService, "monitors", 0);
@@ -86,6 +89,8 @@ Item {
             player.trackTitle = "测试曲目";
             player.trackArtist = "测试歌手";
             player.canPlay = player.canSeek = true;
+            player.lengthSupported = player.positionSupported = true;
+            player.length = 180;
             player.position = player.playCalls = 0;
             player.skipped = 0;
             secondPlayer.skipped = 0;
@@ -121,7 +126,8 @@ Item {
             const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 15.25, x: "重复句"}, {t: 71.5, x: "重复句"}]);
             const last = view.itemAtIndex(2);
             mouseMove(last, 10, 8);
-            tryCompare(last.children[0].font, "underline", true);
+            tryCompare(last, "color", Theme.onSurface_12);
+            verify(!last.children[0].font.underline);
             mouseClick(last);
             compare(player.position, 71.5);
             compare(controller.activeIndex, 2);
@@ -138,6 +144,190 @@ Item {
             mouseClick(view.itemAtIndex(0));
             compare(player.position, 0.1); // DMS clamps a zero timestamp to the start.
             compare(player.playCalls, 1);
+        }
+
+        function test_hoverBilingualLine() {
+            player.isPlaying = false;
+            PluginService.saved = {translateLyrics: true, upcomingLyricStyle: {color: "#abcdef"}};
+            const controller = loadTimedLyrics([{t: 0, x: "开头"}, {t: 15, x: "Example"}]);
+            expectRequest("Example").finish('[[["第二句"]]]');
+            verify(waitForPolish(popup.Window.window));
+            const current = view.itemAtIndex(0);
+            const next = view.itemAtIndex(1);
+            const height = next.height;
+            checkPopupLine(next, "第二句", "Example");
+            for (const label of next.children) {
+                mouseMove(label, 10, 5);
+                tryCompare(next, "color", Theme.onSurface_12);
+                compare(label.color, Qt.color("#abcdef"));
+                verify(!label.font.underline);
+                compare(next.height, height);
+                compare(controller.activeIndex, 0);
+            }
+            mouseMove(current, 10, 5);
+            tryCompare(current, "color", Theme.onSurface_12);
+            compare(next.color.a, 0);
+            player.canSeek = false;
+            tryCompare(current.color, "a", 0);
+            mouseMove(next, 10, 5);
+            compare(next.color.a, 0);
+        }
+
+        function test_seekbarProgress() {
+            compare(seekbar.Accessible.name, "播放进度");
+            compare(seekbar.Accessible.role, Accessible.Slider);
+            compare(seekbar.value, 0);
+            player.position = 45;
+            compare(seekbar.value, 0.25);
+            player.isPlaying = false;
+            player.length = 90;
+            compare(seekbar.value, 0.5);
+            for (const width of [388, 290]) {
+                popup.width = width;
+                verify(waitForPolish(popup.Window.window));
+                compare(progress.y, header.y + header.height);
+                compare(view.y, progress.y + progress.height);
+                compare(seekbar.width, view.width);
+                verify(seekbar.height >= 20);
+                insideCover(seekbar);
+            }
+            player.position = 110;
+            compare(seekbar.value, 1);
+            player.position = -1;
+            compare(seekbar.value, 0);
+        }
+
+        function test_seekbarDrag_data() {
+            return [{tag: "flat", wave: false}, {tag: "wave", wave: true}];
+        }
+
+        function test_seekbarDrag(data) {
+            MediaOptions.waveProgress = data.wave;
+            player.isPlaying = false;
+            const controller = loadTimedLyrics(Array.from({length: 90}, (_, i) => ({t: i * 2, x: "测试行 " + i})));
+            verify(controller.seekToLine(15));
+            tryVerify(() => centered(15));
+            fuzzyCompare(seekbar.value, 1 / 6, 0.001);
+            mouseWheel(view, 30, 90, 0, -360);
+            tryVerify(() => view.browsing && !view.moving);
+            const preview = findChild(seekbar, "seekTime");
+            const height = popup.height;
+            const x = Math.round(progress.width * 0.75);
+            const y = progress.height + 25;
+            mousePress(progress, progress.width / 2, 2);
+            verify(seekbar.isSeeking && preview.visible);
+            compare(preview.text, "1:30 / 3:00");
+            mouseMove(progress, x, y, 10, Qt.LeftButton);
+            const target = seekbar.value * player.length;
+            fuzzyCompare(target, 135, 2);
+            verify(view.browsing && !view.moving);
+            compare(player.position, 30);
+            compare(controller.activeIndex, 15);
+            compare(popup.height, height);
+            mouseRelease(progress, x, y);
+            verify(!seekbar.isSeeking && !preview.visible && !view.browsing);
+            fuzzyCompare(player.position, target, 0.01);
+            const index = Math.floor(target / 2);
+            tryVerify(() => centered(index));
+            compare(widget.lyricLine, "测试行 " + index);
+            verify(!player.isPlaying);
+            compare(player.playCalls, 0);
+            tryCompare(seekbar, "committedSeekRatio", -1);
+            verify(controller.seekToLine(30));
+            fuzzyCompare(seekbar.value, 1 / 3, 0.001);
+        }
+
+        function test_seekbarWithoutTimedLyrics() {
+            LyricsService.controller = {synced: false, plainLines: Array(60).fill("纯文本")};
+            tryCompare(view, "count", 60);
+            view.positionViewAtEnd();
+            verify(waitForPolish(popup.Window.window));
+            const before = view.contentY;
+            mouseClick(progress);
+            compare(player.position, 90);
+            verify(player.isPlaying);
+            compare(view.contentY, before);
+            LyricsService.controller = null;
+            tryCompare(view, "count", 0);
+            seekbar.forceActiveFocus();
+            keyClick(Qt.Key_Right);
+            compare(player.position, 95);
+            keyClick(Qt.Key_Left);
+            compare(player.position, 90);
+            mousePress(progress, 20, 12);
+            mouseMove(progress, progress.width + 10, 12, 10, Qt.LeftButton);
+            compare(seekbar.value, 1);
+            compare(findChild(seekbar, "seekTime").text, "2:58 / 3:00");
+            player.position = 92;
+            compare(seekbar.value, 1);
+            mouseRelease(progress, progress.width + 10, 12);
+            fuzzyCompare(player.position, player.length * 0.99, 0.01);
+            mouseClick(progress, 1, 12);
+            compare(player.position, 0.1);
+            compare(player.playCalls, 0);
+            tryCompare(seekbar, "committedSeekRatio", -1);
+        }
+
+        function test_seekbarUnavailable() {
+            player.position = 60;
+            player.canSeek = false;
+            verify(!seekbar.canSeek);
+            fuzzyCompare(seekbar.value, 1 / 3, 0.001);
+            mouseClick(progress);
+            compare(player.position, 60);
+            player.canSeek = true;
+            const height = popup.height;
+            for (const length of [0, -5, NaN, Infinity]) {
+                player.length = length;
+                verify(!seekbar);
+                mouseClick(progress);
+                compare(player.position, 60);
+                compare(popup.height, height);
+            }
+            player.length = 180;
+            for (const key of ["lengthSupported", "positionSupported"]) {
+                player[key] = false;
+                verify(!seekbar);
+                mouseClick(progress);
+                compare(player.position, 60);
+                player[key] = true;
+                verify(seekbar.canSeek);
+            }
+            MprisController.activePlayer = null;
+            verify(!seekbar);
+            tryCompare(MprisController, "positionConsumers", 0);
+        }
+
+        function test_seekbarInterrupted() {
+            player.position = 15;
+            secondPlayer.position = 55;
+            for (const change of [
+                () => player.trackTitle = "另一首",
+                () => player.trackChanged(),
+                () => { player.canSeek = false; player.canSeek = true; },
+                () => { popup.item.parentPopout = {shouldBeVisible: false}; popup.item.parentPopout = null; },
+                () => MprisController.activePlayer = secondPlayer
+            ]) {
+                mousePress(progress, 80, 12);
+                verify(seekbar.isSeeking);
+                change();
+                mouseRelease(progress, 160, 12);
+                verify(!seekbar.isSeeking);
+                compare(player.position, 15);
+                compare(secondPlayer.position, 55);
+                tryCompare(MprisController, "positionConsumers", 1);
+            }
+            mouseClick(progress);
+            compare(secondPlayer.position, 90);
+            MprisController.activePlayer = player;
+            fuzzyCompare(seekbar.value, 15 / 180, 0.001);
+            popup.active = false;
+            try {
+                tryCompare(MprisController, "positionConsumers", 0);
+            } finally {
+                popup.active = true;
+            }
+            tryCompare(MprisController, "positionConsumers", 1);
         }
 
         function test_nonSeekableLyrics() {
@@ -222,7 +412,29 @@ Item {
 
         function centered(index) {
             const row = view.itemAtIndex(index);
-            return !!row && row.highlighted && Math.abs(row.mapToItem(view, 0, row.height / 2).y - view.height / 2) <= 1;
+            return !!row && row.highlighted && Math.abs(row.mapToItem(popup, 0, row.height / 2).y - popup.height / 2) <= 1;
+        }
+
+        function firstAtTop() {
+            const first = view.itemAtIndex(0);
+            return !!first && view.atYBeginning && Math.abs(first.mapToItem(view, 0, 0).y) <= 1;
+        }
+
+        function test_followIntro() {
+            player.isPlaying = false;
+            const controller = loadTimedLyrics(Array.from({length: 40}, (_, i) => ({t: 10 + i * 3, x: "前奏 " + i})));
+            compare(controller.activeIndex, -1);
+            tryVerify(firstAtTop);
+            for (const index of [0, 1, 2]) {
+                verify(controller.seekToLine(index));
+                verify(waitForPolish(popup.Window.window));
+                verify(view.itemAtIndex(index).highlighted);
+                verify(firstAtTop());
+            }
+            verify(controller.seekToLine(12));
+            tryVerify(() => centered(12));
+            verify(controller.seekToTime(0));
+            tryVerify(() => controller.activeIndex === -1 && firstAtTop());
         }
 
         function test_followPlayback() {
@@ -230,7 +442,7 @@ Item {
             const controller = loadTimedLyrics(Array.from({length: 80}, (_, i) => ({
                 t: i === 33 ? 64.65 : i * 2, x: "测试行 " + i
             })));
-            tryVerify(() => centered(0));
+            tryVerify(firstAtTop);
             verify(controller.seekToLine(32));
             tryVerify(() => centered(32));
             compare(view.itemAtIndex(32).children[0].font.pixelSize, Theme.fontSizeLarge);
@@ -246,7 +458,8 @@ Item {
             verify(controller.seekToLine(79));
             tryVerify(() => centered(79));
             verify(controller.seekToLine(0));
-            tryVerify(() => centered(0));
+            tryVerify(firstAtTop);
+            verify(view.itemAtIndex(0).highlighted);
             popup.active = false;
             try {
                 verify(controller.seekToLine(48));
@@ -256,18 +469,52 @@ Item {
             tryVerify(() => centered(48));
         }
 
+        function test_centerInPopout() {
+            player.isPlaying = false;
+            widget.parentScreen = {height: 900, y: 0};
+            PluginService.saved = {currentLyricStyle: {size: 18}};
+            const controller = loadTimedLyrics(Array.from({length: 40}, (_, i) => ({t: i * 3, x: "定位 " + i})));
+            verify(controller.seekToLine(20));
+            mouseClick(widget);
+            const dialog = PopoutManager.current;
+            const oldSize = Theme.fontSizeLarge;
+            try {
+                // Measure from the outer PluginPopout, including its padding and the full playback header.
+                const panel = dialog.item.children[0].children[0].item.children[1];
+                const list = panel.children[panel.children.length - 1];
+                const atCenter = index => {
+                    const row = list.itemAtIndex(index);
+                    return !!row && row.highlighted
+                        && Math.abs(row.mapToItem(dialog.item, 0, row.height / 2).y - dialog.popupHeight / 2) <= 1;
+                };
+                tryVerify(() => atCenter(20));
+                const y = list.y;
+                // Reflow the controls without changing the width of the list or the active lyric.
+                Theme.fontSizeLarge = 30;
+                tryVerify(() => list.y > y && atCenter(20));
+                verify(controller.seekToLine(39));
+                tryVerify(() => atCenter(39));
+                verify(list.contentY + list.height <= list.originY + list.contentHeight + list.bottomMargin + 1);
+            } finally {
+                Theme.fontSizeLarge = oldSize;
+                dialog.close();
+            }
+        }
+
         function test_popupMotion() {
             const lines = Array.from({length: 40}, (_, i) => ({t: i === 3 ? 4.25 : 2 * i, x: "滚动 " + i}));
             const controller = loadTimedLyrics(lines);
-            tryVerify(() => centered(0));
+            tryVerify(firstAtTop);
             verify(view.moveDuration(2) < view.moveDuration(1));
             const start = view.contentY;
             controller.activeIndex = 1;
-            tryVerify(() => view.focusProgress > 0 && view.focusProgress < 1 && view.contentY > start);
+            tryVerify(() => view.focusProgress > 0 && view.focusProgress < 1);
+            compare(view.contentY, start);
             const current = view.itemAtIndex(1);
             verify(current.scale < 1 && current.opacity < 1);
             Theme.reduceMotion = true;
-            tryVerify(() => centered(1), 100);
+            tryVerify(firstAtTop, 100);
+            verify(current.highlighted);
             compare(current.scale, 1);
             compare(current.opacity, 1);
             Theme.reduceMotion = false;
@@ -285,18 +532,19 @@ Item {
             player.canSeek = false;
             PluginService.saved = {currentLyricStyle: {size: 22}};
             const controller = loadTimedLyrics(Array.from({length: 30}, (_, i) => ({
-                t: i * 5, x: i === 1 ? "换行测试".repeat(5) : "短句 " + i
+                t: i * 5, x: i === 13 ? "换行测试".repeat(5) : "短句 " + i
             })));
-            tryVerify(() => centered(0));
-            for (const index of [1, 2]) {
+            controller.activeIndex = 12;
+            tryVerify(() => centered(12));
+            for (const index of [13, 14]) {
                 const row = view.itemAtIndex(index);
-                const centerY = () => row.mapToItem(view, 0, row.height / 2).y;
+                const centerY = () => row.mapToItem(popup, 0, row.height / 2).y;
                 const before = centerY();
                 controller.activeIndex = index;
                 tryVerify(() => view.focusProgress > 0 && view.focusProgress < 0.8);
-                compare(row.children[0].lineCount, index === 1 ? 2 : 1);
+                compare(row.children[0].lineCount, index === 13 ? 2 : 1);
                 // The line should advance from its old position even when the preceding row loses a line.
-                fuzzyCompare(centerY(), before + (view.height / 2 - before) * view.focusProgress, 2);
+                fuzzyCompare(centerY(), before + (popup.height / 2 - before) * view.focusProgress, 2);
                 mousePress(row, 12, 8);
                 const held = centerY();
                 wait(100);
@@ -1845,7 +2093,7 @@ Item {
             const last = view.itemAtIndex(data.count - 1);
             verify(view.atYEnd && !!last, "scroll did not reach the last row");
             verify(last.mapToItem(view, 0, last.height).y <= view.height + 1, "last row clipped");
-            compare(cover.height, popup.item.implicitHeight);
+            compare(cover.height, popup.item.implicitHeight + PopoutMetrics.contentPadding);
             insideCover(column);
             insideCover(view);
             insideCover(albumArt);
@@ -1964,6 +2212,29 @@ Item {
         function art(color) {
             const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="' + color + '"/></svg>';
             return "data:image/svg+xml," + encodeURIComponent(svg);
+        }
+
+        function test_backdropInset() {
+            widget.parentScreen = {height: 900, y: 0};
+            TrackArtService.resolvedArtUrl = art("blue");
+            mouseClick(widget);
+            const dialog = PopoutManager.current;
+            try {
+                const surface = dialog.item.children[0].children[0].item;
+                const background = surface.children[0];
+                tryCompare(background, "visible", true);
+                verify(waitForPolish(popup.Window.window));
+                const gap = PopoutMetrics.contentPadding / 2;
+                const pos = background.mapToItem(dialog.item, 0, 0);
+                compare(pos.x, gap);
+                compare(pos.y, gap);
+                compare(dialog.popupWidth - pos.x - background.width, gap);
+                compare(dialog.popupHeight - pos.y - background.height, gap);
+                compare(background.radius, Theme.windowRadius - gap);
+                compare(surface.children[1].mapToItem(background, 0, 0), Qt.point(Theme.spacingM, Theme.spacingM));
+            } finally {
+                dialog.close();
+            }
         }
 
         function test_cover() {

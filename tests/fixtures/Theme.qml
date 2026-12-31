@@ -3,6 +3,7 @@ import QtQuick
 
 QtObject {
     property real cornerRadius: windowRadius
+    property real cornerRadiusXS: 4
     property bool reduceMotion: false
     property color cardSurface: "#323232"
     property var expressiveDurations: ({expressiveEffects: 80, expressiveFastSpatial: 80, expressiveDefaultSpatial: 80})
@@ -30,9 +31,14 @@ QtObject {
     property color widgetTextColor: "#fff"
     property color widgetIconColor: "#fff"
     property color onSurface: "#fff"
+    property color onSurface_12: Qt.alpha(onSurface, 0.12)
+    property color onSurface_38: Qt.alpha(onSurface, 0.38)
+    property color focusRingColor: primary
     property string elevationLightDirection: "autoBar"
     property int listItemHeight: 40
     property int focusRingOffset: 2
+    function withAlpha(color, alpha) { return Qt.alpha(color, alpha); }
+    function fullRadius(width, height) { return Math.min(width, height) / 2; }
     function snap(value, dpr) { return Math.round(value * dpr) / dpr; }
     function barIconSize() { return 24; }
     function barThickness(padding, dpr) { return 40 + padding; }

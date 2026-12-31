@@ -46,10 +46,11 @@ printf 'import QtQuick\nRectangle { clip: true }\n' > ClippingRectangle.qml
 qml_module Quickshell "$work"/{Singleton,Quickshell}.qml "$fixtures/ScriptModel.qml"
 qml_module Quickshell.Widgets "$work/ClippingRectangle.qml"
 qml_module Quickshell.Io "$fixtures"/{Process,ProcessLog,StdioCollector}.qml
-qml_module Quickshell.Services.Mpris "$fixtures/MprisPlayer.qml"
+singleton MprisPlaybackState 'enum State { Stopped, Playing, Paused }'
+qml_module Quickshell.Services.Mpris "$fixtures/MprisPlayer.qml" "$work/MprisPlaybackState.qml"
 qml_module Quickshell.Services.Pipewire "$fixtures/PwNodePeakMonitor.qml"
 # Exercise the installed LyricsController and bar mouse handlers without a backend.
-singleton MediaOptions 'property var enabledLyricsProviders: []'
+singleton MediaOptions 'property var enabledLyricsProviders: []; property bool waveProgress: false'
 singleton DMSService 'property var capabilities: ["lyrics"]; property bool isConnected: false'
 singleton PopoutMetrics 'readonly property int contentPadding: 16'
 singleton Log 'function scoped(name) { return console; }'
@@ -58,7 +59,7 @@ singleton BlurService 'readonly property bool enabled: false'
 singleton BarWidgetService 'function registrationForItem(item) { return null; }'
 singleton CompositorService 'function getScreenScale(screen) { return 1; } function framePeerSurfacesUseOverlayForScreen(screen) { return false; }'
 qml_module qs.Common "$fixtures"/{Theme,PopoutManager,SettingsData}.qml "$work"/{MediaOptions,PopoutMetrics,Log,LayerShell}.qml \
-    "$dms/DCommon/Common/I18n.qml" "$dms/Common/ElevationShadow.qml"
+    "$dms/DCommon/Common/I18n.qml" "$dms"/Common/{ElevationShadow,Timing}.qml
 qml_module qs.Modules.DDash "$fixtures/DashMetrics.qml"
 qml_module qs.Modules.DBar "$fixtures/BarMetrics.qml"
 qml_module qs.Modules.SurfaceWidgets "$dms/Modules/SurfaceWidgets/BarPill.qml"
@@ -66,7 +67,7 @@ ln -s "$dms/Common/QmlUtils.js" qs/Common/
 qml_module qs.Modules.Plugins "$dms"/Modules/Plugins/{BasePill,PluginComponent,PluginSettings,PluginPopout,PopoutComponent,ToggleSetting,SliderSetting}.qml
 qml_module qs.Services "$fixtures"/{MprisController,TrackArtService,LyricsService,PluginService,AudioService,PopoutService}.qml \
     "$work"/{DMSService,BlurService,BarWidgetService,CompositorService}.qml "$dms"/Services/{LyricsSubscription,LyricsController}.qml
-qml_module qs.Widgets "$dms"/Widgets/{MediaArtBackdrop,MediaArtwork,DDivider}.qml "$fixtures/DPopout.qml"
+qml_module qs.Widgets "$dms"/Widgets/{MediaArtBackdrop,MediaArtwork,DDivider,DSeekbar}.qml "$fixtures/DPopout.qml"
 
 # Limit singleton initialization to the controls' dependencies, without starting desktop services.
 mkdir -p qs/DCommon/Common

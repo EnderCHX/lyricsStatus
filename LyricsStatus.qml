@@ -257,7 +257,7 @@ PluginComponent {
         active: root.shouldSubscribe && LyricsService.allowed
     }
 
-    component LyricText: Column {
+    component LyricText: Rectangle {
         id: line
 
         required property int lineIndex
@@ -272,6 +272,7 @@ PluginComponent {
         readonly property bool seekable: root.playerAvailable && !!root.lyrics?.canSeekLines
             && root.lyrics.player === root.activePlayer && !root.lyrics.settling
             && Number.isFinite(cue?.t) && cue.t >= 0 && !!cue.x?.trim()
+        readonly property bool hovered: seekable && hover.hovered
 
         function playFromLine() {
             if (!seekable)
@@ -284,33 +285,38 @@ PluginComponent {
                 player.play();
         }
 
-        spacing: Theme.spacingXXS
+        implicitHeight: (secondary.visible ? secondary.y + secondary.height : primary.y + primary.height) + Theme.spacingXXS
+        radius: Theme.cornerRadiusXS
+        color: hovered ? Theme.onSurface_12 : "transparent"
         Accessible.role: seekable ? Accessible.Button : Accessible.StaticText
         Accessible.name: translation ? translation + "\n" + originalText : primary.text
         Accessible.onPressAction: playFromLine()
 
         StyledText {
             id: primary
-            width: line.width
+            x: Theme.spacingXS
+            y: Theme.spacingXXS
+            width: Math.max(0, line.width - 2 * x)
             text: line.translation || line.originalText
             color: line.lineStyle.color
             font.family: line.lineStyle.family || resolvedFontFamily
             font.pixelSize: line.lineStyle.size
             font.weight: line.lineStyle.weight
-            font.underline: line.seekable && hover.hovered
             horizontalAlignment: root.lyricAlignment
             wrapMode: Text.Wrap
             Accessible.ignored: true
         }
 
         StyledText {
-            width: line.width
+            id: secondary
+            x: primary.x
+            y: primary.y + primary.height + Theme.spacingXXS
+            width: primary.width
             text: line.translation ? line.originalText : ""
             visible: text.length > 0
             color: line.lineStyle.secondaryColor
             font.family: primary.font.family
             font.pixelSize: line.lineStyle.secondarySize
-            font.underline: primary.font.underline
             horizontalAlignment: root.lyricAlignment
             wrapMode: Text.Wrap
             Accessible.ignored: true
@@ -800,6 +806,87 @@ PluginComponent {
         }
     }
 
+    component PlaybackProgress: Loader {
+        id: progress
+
+        required property bool showing
+        signal seeked()
+        readonly property var player: root.activePlayer
+        readonly property real duration: player?.positionSupported && player.lengthSupported
+            && Number.isFinite(player.length) && player.length > 0 ? player.length : 0
+
+        // Include the spacing above and below the thin track in the drag target.
+        width: parent.width
+        height: Math.max(24, 2 * Theme.spacingS + 8)
+        active: showing && duration > 0
+
+        // DSeekbar holds a pending position until release. Drop the grab and preview on track changes.
+        function discardSeek() {
+            const bar = item as Widgets.DSeekbar;
+            if (bar && (bar.isSeeking || bar.committedSeekRatio >= 0)) {
+                sourceComponent = null;
+                sourceComponent = seekControl;
+            }
+        }
+
+        onPlayerChanged: discardSeek()
+        Connections {
+            target: progress.player
+            function onTrackChanged() { progress.discardSeek(); }
+            function onCanSeekChanged() { progress.discardSeek(); }
+        }
+
+        Widgets.DDivider {
+            anchors.verticalCenter: parent.verticalCenter
+            visible: !progress.active
+            color: Qt.alpha(Theme.surfaceText, 0.12)
+        }
+
+        sourceComponent: Component {
+            id: seekControl
+
+            Widgets.DSeekbar {
+                id: seekbar
+                activePlayer: progress.player
+                stableLength: progress.duration
+                enabled: !!activePlayer?.canSeek
+                Accessible.name: "播放进度"
+                showHandle: canSeek
+                handleSize: 10
+                handleDragWidth: 4
+                handleDragHeight: 16
+                handleGap: 3
+                waveLineWidth: 3
+                onCommittedSeekRatioChanged: if (committedSeekRatio >= 0) progress.seeked()
+
+                function formatTime(seconds) {
+                    return Math.floor(seconds / 60) + ":" + String(Math.floor(seconds % 60)).padStart(2, "0");
+                }
+
+                Rectangle {
+                    visible: seekbar.isSeeking
+                    x: Math.max(0, Math.min(parent.width - width, seekbar.value * parent.width - width / 2))
+                    y: -height
+                    width: timeLabel.implicitWidth + 2 * Theme.spacingS
+                    height: timeLabel.implicitHeight + Theme.spacingXS
+                    radius: height / 2
+                    color: Theme.primaryContainer
+
+                    StyledText {
+                        id: timeLabel
+                        objectName: "seekTime"
+                        anchors.centerIn: parent
+                        text: visible ? seekbar.formatTime(seekbar.positionForRatio(seekbar.value))
+                            + " / " + seekbar.formatTime(seekbar.stableLength) : ""
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: Theme.accentOnPrimaryContainer
+                        Accessible.ignored: true
+                    }
+                }
+            }
+        }
+    }
+
     popoutWidth: 420
     popoutContent: Component {
         Item {
@@ -807,25 +894,27 @@ PluginComponent {
 
             property var parentPopout: null
             readonly property bool showing: visible && (parentPopout?.shouldBeVisible ?? true)
+            // Extend the cover into half of PluginPopout's padding on all four sides.
+            readonly property real halfPadding: PopoutMetrics.contentPadding / 2
             // Keep the text rectangle inside the cover's rounded corners, even at the end of the list.
-            readonly property real contentInset: Math.max(Theme.spacingM, Math.ceil(Math.min(Theme.windowRadius, width / 2) / 3))
-            implicitHeight: popoutColumn.implicitHeight + 2 * contentInset
+            readonly property real contentInset: Math.max(Theme.spacingM, Math.ceil(Math.min(backdrop.radius, backdrop.width / 2) / 3))
+            implicitHeight: popoutColumn.implicitHeight + 2 * (contentInset - halfPadding)
 
             Widgets.MediaArtBackdrop {
                 id: backdrop
                 anchors.fill: parent
+                anchors.margins: -popoutSurface.halfPadding
                 activePlayer: root.activePlayer
                 artUrl: root.playerAvailable && TrackArtService.artReadyFor(root.activePlayer) ? TrackArtService.resolvedArtUrl : ""
-                radius: Theme.windowRadius
+                radius: Math.max(0, Theme.windowRadius - popoutSurface.halfPadding)
             }
 
             Column {
                 id: popoutColumn
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
+                anchors.left: backdrop.left
+                anchors.right: backdrop.right
+                anchors.top: backdrop.top
                 anchors.margins: popoutSurface.contentInset
-                spacing: Theme.spacingS
                 clip: true
 
                 GridLayout {
@@ -945,8 +1034,9 @@ PluginComponent {
                     }
                 }
 
-                Widgets.DDivider {
-                    color: Qt.alpha(Theme.surfaceText, 0.12)
+                PlaybackProgress {
+                    showing: popoutSurface.showing
+                    onSeeked: if (root.lyrics?.synced) transcript.resetFollowing()
                 }
 
                 StyledText {
@@ -965,16 +1055,19 @@ PluginComponent {
                     width: parent.width
                     height: Math.min(contentHeight, 360)
                     clip: true
-                    spacing: root.translateLyrics ? Theme.spacingM : Theme.spacingS
+                    // Part of the gap now belongs to the row's hover background.
+                    spacing: (root.translateLyrics ? Theme.spacingM : Theme.spacingS) - 2 * Theme.spacingXXS
                     model: root.lyricLines || []
-                    // Leave space to center even the first and last cues. Short songs fit without scrolling.
-                    topMargin: root.lyrics?.synced && contentHeight > height ? height / 2 : 0
-                    bottomMargin: topMargin
+                    // Reserve enough space below the final cue to reach the same center as earlier cues.
+                    bottomMargin: root.lyrics?.synced && scrollable ? height - popupCenterY : 0
                     currentIndex: -1
                     cacheBuffer: 0
                     boundsBehavior: Flickable.StopAtBounds
 
                     readonly property bool showing: visible && popoutSurface.showing
+                    readonly property bool scrollable: contentHeight > height
+                    // Express the whole popout's midpoint in list coordinates, including changes to the header.
+                    readonly property real popupCenterY: Math.max(0, popoutSurface.height / 2 - popoutColumn.y - y)
                     readonly property int activeLine: root.activeLine
                     property bool browsing: false
                     property bool positioned: false
@@ -1012,7 +1105,8 @@ PluginComponent {
                     }
 
                     function followCurrent() {
-                        if (!showing || browsing || moving || hold.pressed || !count || height <= 0 || !root.lyrics?.synced)
+                        // A seek can queue this call just before the popout loader detaches the view.
+                        if (!Window.window || !showing || browsing || moving || hold.pressed || !count || height <= 0 || !root.lyrics?.synced)
                             return;
                         const index = Math.max(0, activeLine);
                         if (index >= count)
@@ -1029,14 +1123,15 @@ PluginComponent {
                         const row = itemAtIndex(index);
                         if (!row)
                             return;
-                        // Align an exceptionally tall row at its beginning so the first words stay readable.
-                        const target = topMargin > 0 ? Math.round(row.y - Math.max(0, (height - row.height) / 2)) : originY;
+                        // Keep the list at the top until the active cue reaches the center. Tall cues start at the top.
+                        const centered = row.y - Math.max(0, popupCenterY - row.height / 2);
+                        const target = scrollable ? Math.max(originY, Math.round(centered)) : originY;
                         const changed = lastLine !== activeLine;
                         const duration = moveDuration(index);
                         if (changed) {
                             focusIn.stop();
                             focusProgress = 1;
-                            if (!jump && topMargin > 0 && motionEnabled && root.playing && lastLine >= 0 && activeLine === lastLine + 1) {
+                            if (!jump && scrollable && motionEnabled && root.playing && lastLine >= 0 && activeLine === lastLine + 1) {
                                 focusIn.duration = duration;
                                 focusIn.start();
                             }
@@ -1069,7 +1164,8 @@ PluginComponent {
                     onModelChanged: resetFollowing()
                     onShowingChanged: resetFollowing()
                     onActiveLineChanged: Qt.callLater(followCurrent)
-                    onTopMarginChanged: Qt.callLater(followCurrent)
+                    onScrollableChanged: Qt.callLater(followCurrent)
+                    onPopupCenterYChanged: Qt.callLater(followCurrent)
                     onHeightChanged: Qt.callLater(followCurrent)
                     onWidthChanged: Qt.callLater(followCurrent)
                     onMovementStarted: {
@@ -1151,7 +1247,7 @@ PluginComponent {
                             return 1 - (1 - start) * remaining;
                         }
                         opacity: {
-                            if (!transcript.motionEnabled || !transcript.topMargin || transcript.activeLine < 0)
+                            if (hovered || !transcript.motionEnabled || !transcript.scrollable || transcript.activeLine < 0)
                                 return 1;
                             if (highlighted)
                                 return 0.75 + 0.25 * transcript.focusProgress;
