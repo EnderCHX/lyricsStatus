@@ -26,10 +26,11 @@ PluginSettings {
         // saveValue also needs this default so switching an inherited true to false is saved.
         if (key === "showVisualizer")
             fallback = SettingsData.audioVisualizerEnabled === true;
-        if (key === "scrollLongLyrics")
+        if (key === "scrollLongLyrics" || key === "karaoke")
             fallback = true;
         const value = pluginService?.loadPluginData(pluginId, key, fallback) ?? fallback;
-        return key === "translateLyrics" || key === "showVisualizer" || key === "scrollLongLyrics" ? value === true : value;
+        return key === "translateLyrics" || key === "showVisualizer" || key === "scrollLongLyrics" || key === "karaoke"
+            ? value === true : value;
     }
 
     // DMS controls also call saveValue when loading values from the other view.
@@ -296,6 +297,13 @@ PluginSettings {
     LyricStyleEditor {
         objectName: "barLyricStyleEditor"
         bar: true
+    }
+
+    ToggleSetting {
+        settingKey: "karaoke"
+        label: "歌词逐字高亮"
+        description: "状态栏和弹窗中的当前句随播放进度从左向右高亮。优先使用逐字或逐词时间，只有逐句时间时按整句时长估算。"
+        defaultValue: true
     }
 
     ToggleSetting {

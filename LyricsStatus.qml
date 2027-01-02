@@ -29,6 +29,7 @@ PluginComponent {
         return barAnimations.includes(effect) || effect === "random" || effect === "none" ? effect : "roll";
     }
     readonly property bool scrollLongLyrics: (pluginData.scrollLongLyrics ?? true) === true
+    readonly property bool karaoke: (pluginData.karaoke ?? true) === true
     // Existing installations inherit DMS's audio preference until the user makes a local choice.
     readonly property bool showVisualizer: (pluginData.showVisualizer ?? SettingsData.audioVisualizerEnabled) === true
     readonly property string visualizerPosition: {
@@ -156,21 +157,51 @@ PluginComponent {
                 match = stamp.exec(text);
             }
             for (const t of times)
-                cues.push({t, x: text});
+                cues.push({t, x: text, repeatOffset: t - times[0]});
         }
         if (!cues.some(cue => cue.x))
             return null;
         // A positive LRC offset advances the lyrics. Group simultaneous lines as DMS does.
         const result = [];
-        for (const cue of cues.sort((a, b) => a.t - b.t)) {
-            cue.t = Math.max(0, cue.t - offset) / 1000;
+        for (const raw of cues.sort((a, b) => a.t - b.t)) {
+            const cue = lrcCue(raw, offset);
             const last = result[result.length - 1];
-            if (last?.t === cue.t)
+            if (last?.t === cue.t) {
                 last.x = [last.x, cue.x].filter(Boolean).join("\n");
-            else
+                // Simultaneous lines share one display row, not one sequence of words.
+                delete last.w;
+                delete last.e;
+            } else {
                 result.push(cue);
+            }
         }
         return result;
+    }
+
+    // Enhanced LRC puts absolute word starts inside a line. A final marker
+    // without text ends the last word; repeated line stamps shift all markers.
+    function lrcCue(raw, offset) {
+        const cue = {t: Math.max(0, raw.t - offset) / 1000, x: raw.x};
+        const marker = /<(\d{1,3}):([0-5]\d)(?:\.(\d{1,3}))?>/g;
+        const words = [];
+        let start = cue.t, cursor = 0, match;
+        while ((match = marker.exec(raw.x)) !== null) {
+            const ms = (Number(match[1]) * 60 + Number(match[2])) * 1000 + Number((match[3] ?? "").padEnd(3, "0"));
+            const at = Math.max(0, ms + raw.repeatOffset - offset) / 1000;
+            if (match.index > cursor)
+                words.push({t: start, e: at, x: raw.x.slice(cursor, match.index)});
+            start = at;
+            cursor = marker.lastIndex;
+        }
+        if (cursor) {
+            if (cursor < raw.x.length)
+                words.push({t: start, x: raw.x.slice(cursor)});
+            else
+                cue.e = start;
+            cue.x = words.map(word => word.x).join("");
+            cue.w = words;
+        }
+        return cue;
     }
 
     // Both kinds of timed lyrics and the seek bar use the same player clock.
@@ -223,9 +254,10 @@ PluginComponent {
                     hi = mid;
             }
             index = lo - 1;
+            sweep.position = at;
             if (!player || !anchorRate)
                 return;
-            // With the popout closed only wake at the next line boundary.
+            // The sweep samples this same anchor without waking the seek bar or searching for lines.
             const next = lines?.[lo]?.t ?? Infinity;
             const delay = Math.min(progressUsers ? 80 : Infinity, (next - position) * 1000 / anchorRate);
             if (Number.isFinite(delay)) {
@@ -314,6 +346,83 @@ PluginComponent {
         repeat: true
         running: !!lyricClock.busName
         onTriggered: lyricClock.checkPosition()
+    }
+
+    // Only the current cue needs frame updates. Seeks, pauses and corrections
+    // set position directly in lyricClock.update(), even with the popout closed.
+    FrameAnimation {
+        id: sweep
+        property real position: 0
+        property int users: 0
+        readonly property var cue: root.karaoke && !Theme.reduceMotion && root.timedLyrics && root.originalLyric
+            ? lyricClock.lines?.[root.activeLine] : null
+        readonly property real end: {
+            if (!cue)
+                return 0;
+            const next = lyricClock.lines?.[root.activeLine + 1]?.t;
+            const until = Number.isFinite(next) && next > cue.t ? next : root.seekDuration;
+            return Number.isFinite(cue.e) && cue.e > cue.t
+                ? (until > cue.t ? Math.min(cue.e, until) : cue.e) : until;
+        }
+        readonly property bool available: !!cue && end > cue.t
+        running: users > 0 && available && lyricClock.anchorRate > 0 && position < (spans[spans.length - 1]?.e ?? end)
+        onTriggered: position = lyricClock.currentTime()
+
+        // DMS groups voices into parts. Only use a word sequence if it describes
+        // the displayed line in reading order; otherwise sweep the whole cue.
+        readonly property var spans: {
+            if (!available || !cue)
+                return [];
+            const words = cue.parts?.length === 1 ? cue.parts[0].w : cue.w;
+            if (!Array.isArray(words) || !words.length)
+                return [];
+            const result = [];
+            let text = "";
+            for (const word of words) {
+                if (!Number.isFinite(word?.t) || word.t < cue.t || word.t >= end || typeof word.x !== "string")
+                    return [];
+                const last = result[result.length - 1];
+                if (last && word.t < last.t)
+                    return [];
+                text += word.x;
+                const width = wordMetrics.advanceWidth(text.trim());
+                const stop = word.e > word.t && Number.isFinite(word.e) ? Math.min(word.e, end) : end;
+                if (last && last.t === word.t) {
+                    last.width = width;
+                    last.e = stop;
+                } else {
+                    if (last)
+                        last.e = Math.min(last.e, word.t);
+                    result.push({t: word.t, e: stop, width});
+                }
+            }
+            return text.trim() === root.originalLyric ? result : [];
+        }
+        readonly property real progress: {
+            if (!available || position <= cue.t)
+                return 0;
+            if (position >= end)
+                return 1;
+            const width = spans[spans.length - 1]?.width;
+            if (!width)
+                return (position - cue.t) / (end - cue.t);
+            let before = 0;
+            for (const span of spans) {
+                if (position <= span.t)
+                    break;
+                if (position < span.e)
+                    return (before + (span.width - before) * (position - span.t) / (span.e - span.t)) / width;
+                before = span.width;
+            }
+            return before / width;
+        }
+    }
+
+    FontMetrics {
+        id: wordMetrics
+        font.family: root.currentStyle.family || Qt.application.font.family
+        font.pixelSize: root.currentStyle.size
+        font.weight: root.currentStyle.weight
     }
 
     // Leave time to read a short cue before the next transition, including at faster playback rates.
@@ -454,6 +563,95 @@ PluginComponent {
         active: root.shouldSubscribe && LyricsService.allowed
     }
 
+    // Clip a second rendering of the same text, never a substring: glyphs,
+    // kerning, wrapping, fitted fonts and ellipses stay in exactly the same place.
+    component LyricInk: StyledText {
+        required property Text original
+        width: original.width
+        height: original.height
+        text: original.text
+        font: original.font
+        fontSizeMode: original.fontSizeMode
+        minimumPixelSize: original.minimumPixelSize
+        horizontalAlignment: original.horizontalAlignment
+        wrapMode: original.wrapMode
+        elide: original.elide
+        maximumLineCount: original.maximumLineCount
+        Accessible.ignored: true
+    }
+
+    component KaraokeText: StyledText {
+        id: base
+        required property bool isCurrent
+        required property color normalColor
+        property color pendingColor: normalColor
+        property color sungColor: normalColor
+        readonly property bool sweeping: isCurrent && visible && !!text && sweep.available
+        color: sweeping ? Qt.alpha(pendingColor, Math.min(pendingColor.a, sungColor.a) * 0.62) : normalColor
+
+        Loader {
+            active: base.sweeping
+            sourceComponent: Item {
+                id: ink
+                Component.onCompleted: ++sweep.users
+                Component.onDestruction: --sweep.users
+                // Qt supplies the actual visual rows, including the short last
+                // row. Accumulate widths once per layout, not once per frame.
+                property var rows: []
+                readonly property var lastRow: base.lineCount > 1 ? rows[rows.length - 1] : null
+                readonly property real distance: sweep.progress * (lastRow?.end ?? base.contentWidth)
+                readonly property var currentLine: lastRow ? rows.find(r => r.end > distance) ?? lastRow : null
+                readonly property real rowWidth: currentLine?.width ?? base.contentWidth
+                readonly property real rowLeft: base.effectiveHorizontalAlignment === Text.AlignRight ? base.width - rowWidth
+                    : base.effectiveHorizontalAlignment === Text.AlignHCenter ? (base.width - rowWidth) / 2 : 0
+
+                // Connecting lineLaidOut changes Qt's baseline rounding. Keep
+                // that signal off both visible copies to avoid double outlines.
+                LyricInk {
+                    original: base
+                    visible: false
+                    text: base.lineCount > 1 ? base.text : ""
+                    onLineLaidOut: line => {
+                        if (line.number === 0)
+                            ink.rows.length = 0;
+                        const start = ink.rows[line.number - 1]?.end ?? 0;
+                        ink.rows[line.number] = {y: line.y, height: line.height, width: line.implicitWidth,
+                            start, end: start + line.implicitWidth};
+                        if (line.isLast || line.number + 1 === maximumLineCount)
+                            ink.rowsChanged();
+                    }
+                }
+
+                // Two clips suffice even for a very long wrapped cue.
+                Item {
+                    width: base.width
+                    height: currentRow.y
+                    visible: height > 0
+                    clip: true
+                    LyricInk {
+                        original: base
+                        color: base.sungColor
+                        text: base.lineCount > 1 ? base.text : ""
+                    }
+                }
+
+                Item {
+                    id: currentRow
+                    objectName: "karaokeFill"
+                    y: ink.currentLine?.y ?? 0
+                    height: ink.currentLine?.height ?? base.height
+                    width: Math.max(0, ink.rowLeft + ink.distance - (ink.currentLine?.start ?? 0))
+                    clip: true
+                    LyricInk {
+                        original: base
+                        y: -currentRow.y
+                        color: base.sungColor
+                    }
+                }
+            }
+        }
+    }
+
     component LyricText: Rectangle {
         id: line
 
@@ -494,13 +692,15 @@ PluginComponent {
         Accessible.name: translation ? translation + "\n" + originalText : primary.text
         Accessible.onPressAction: playFromLine()
 
-        StyledText {
+        KaraokeText {
             id: primary
             x: Theme.spacingXS
             y: Theme.spacingXXS
             width: Math.max(0, line.width - 2 * x)
             text: line.translation || line.originalText
-            color: line.lineStyle.color
+            isCurrent: line.highlighted
+            normalColor: line.lineStyle.color
+            pendingColor: root.upcomingStyle.color
             font.family: line.lineStyle.family || resolvedFontFamily
             font.pixelSize: line.lineStyle.size
             font.weight: line.lineStyle.weight
@@ -509,14 +709,17 @@ PluginComponent {
             Accessible.ignored: true
         }
 
-        StyledText {
+        KaraokeText {
             id: secondary
             x: primary.x
             y: primary.y + primary.height + Theme.spacingXXS
             width: primary.width
             text: line.translation ? line.originalText : ""
             visible: text.length > 0
-            color: line.lineStyle.secondaryColor
+            isCurrent: line.highlighted
+            normalColor: line.lineStyle.secondaryColor
+            pendingColor: root.upcomingStyle.secondaryColor
+            sungColor: line.lineStyle.color
             font.family: primary.font.family
             font.pixelSize: line.lineStyle.secondarySize
             horizontalAlignment: root.lyricAlignment
@@ -759,6 +962,7 @@ PluginComponent {
         required property bool stacked
         required property bool scrollable
         required property real phase
+        property bool outgoing: false
         property alias text: label.text
         property real offset: 0
         readonly property real overflow: scrollable ? Math.max(0, label.contentWidth - width) : 0
@@ -773,14 +977,18 @@ PluginComponent {
         opacity: root.transitionEffect === "fade" || root.transitionEffect === "zoom"
             ? Math.max(0, 1 - Math.abs(phase) * 1.6) : 1 - Math.abs(phase) * 0.6
 
-        StyledText {
+        KaraokeText {
             id: label
             readonly property bool customFont: root.barStyle.customSize || !!root.barStyle.family
             x: -Theme.snap(Math.min(frame.offset, frame.overflow), Window.window?.devicePixelRatio)
             width: frame.stacked ? Math.min(root.maxTextWidth, customFont ? root.widgetThickness : 128)
                 : Math.min(implicitWidth, root.maxTextWidth)
             height: customFont && !frame.stacked ? Math.min(implicitHeight, root.widgetThickness) : implicitHeight
-            color: root.barStyle.color
+            isCurrent: !frame.outgoing && root.surfaceLive && !!Window.window?.visible
+            // Keep the completed line lit as it leaves the bar.
+            normalColor: frame.outgoing && root.karaoke ? sungColor : root.barStyle.color
+            pendingColor: Theme.widgetTextColor
+            sungColor: root.barStyle.customColor ? root.barStyle.color : Theme.primary
             font.family: root.barStyle.family || resolvedFontFamily
             font.pixelSize: customFont && frame.stacked
                 ? Math.min(root.barStyle.size, Math.max(minimumPixelSize, Math.floor(width))) : root.barStyle.size
@@ -805,9 +1013,11 @@ PluginComponent {
             && !Theme.reduceMotion && root.activeLine >= 0 && !!root.lyricLine && !root.lyrics?.pending
         readonly property bool canTransition: live && root.playing && root.barLyricEffect !== "none"
         readonly property bool canScroll: live && !stacked && root.scrollLongLyrics
+        readonly property bool followSweep: canScroll && sweep.available
         property int lastIndex: -1
         property var lastLines: null
         property real progress: 1
+        property real panOffset: 0
 
         implicitWidth: stacked ? current.implicitWidth : viewport.width + extra
         implicitHeight: viewport.height + (stacked ? extra : 0)
@@ -845,8 +1055,8 @@ PluginComponent {
 
         function startPan() {
             pan.stop();
-            current.offset = 0;
-            if (current.overflow <= 0)
+            panOffset = 0;
+            if (followSweep || current.overflow <= 0)
                 return;
             const available = root.cueDurationMs(root.activeLine);
             dwell.duration = Math.round(Math.min(750, available * 0.28));
@@ -859,6 +1069,7 @@ PluginComponent {
 
         Component.onCompleted: syncText()
         onCanTransitionChanged: if (!canTransition) finishTransition()
+        onFollowSweepChanged: Qt.callLater(startPan)
         Connections {
             target: root
             function onDisplayTextChanged() { block.syncText(); }
@@ -882,7 +1093,7 @@ PluginComponent {
             id: pan
             paused: running && !root.playing
             PauseAnimation { id: dwell }
-            NumberAnimation { id: glide; target: current; property: "offset" }
+            NumberAnimation { id: glide; target: block; property: "panOffset" }
         }
 
         // Clip just the lyrics. The icon and waveform stay put while the text changes.
@@ -903,6 +1114,9 @@ PluginComponent {
                 id: current
                 stacked: block.stacked
                 scrollable: block.canScroll
+                // Keep the sung word in view when seeking within a long line.
+                offset: block.followSweep ? Math.max(0, Math.min(overflow, (width + overflow) * sweep.progress - width / 2))
+                    : block.panOffset
                 phase: 1 - block.progress
                 x: phase * viewport.slideDistance
                 y: viewport.rollDistance ? phase * viewport.rollDistance : (parent.height - height) / 2
@@ -911,6 +1125,7 @@ PluginComponent {
 
             BarFrame {
                 id: previous
+                outgoing: true
                 stacked: block.stacked
                 scrollable: block.canScroll
                 phase: -block.progress
