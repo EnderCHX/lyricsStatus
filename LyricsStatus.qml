@@ -180,7 +180,7 @@ PluginComponent {
         readonly property var player: root.activePlayer?.positionSupported ? root.activePlayer : null
         readonly property var lines: player && root.timedLyrics && subscription.active && root.lyrics?.player === player
             && !root.lyrics.pending && !root.lyrics.settling && !root.lyrics.refreshPending ? root.lyricLines : null
-        readonly property real speed: player && root.playing ? player.rate ?? 1 : 0
+        readonly property real speed: playbackRate()
         readonly property string busName: player && (lines || progressUsers) && DMSService.isConnected
             && !MprisController.isIdle(player) ? player.dbusName : ""
         property int progressUsers: 0
@@ -198,7 +198,12 @@ PluginComponent {
             return anchor + Math.max(0, Date.now() - anchorWall) * anchorRate / 1000;
         }
 
-        function setPosition(at, rate = speed) {
+        // The speed binding can still describe the old player during a source switch.
+        function playbackRate() {
+            return player?.isPlaying ? player.rate ?? 1 : 0;
+        }
+
+        function setPosition(at, rate = playbackRate()) {
             anchor = Number.isFinite(at) && at >= 0 ? at : 0;
             anchorWall = Date.now();
             anchorRate = Number.isFinite(rate) && rate > 0 ? rate : 0;
@@ -546,12 +551,84 @@ PluginComponent {
         }
     }
 
-    // Both pill orientations share one monitor of DMS's default output.
+    // Match the active MPRIS player to a PipeWire stream for both the popout
+    // and the bar, and follow its actual links as they change.
+    PwObjectTracker {
+        id: playerAudio
+        property int popouts: 0
+        readonly property bool visualize: root.showVisualizer && root.shouldDisplay && root.playing
+            && root.surfaceLive && root.visible && (root.Window.window?.visible ?? false)
+        readonly property var player: (popouts || visualize) && AudioService.pipewireReady ? root.activePlayer : null
+        readonly property var ownerQuery: player?.dbusName && DMSService.isConnected
+            ? {name: player.dbusName} : null
+        property int pid: 0
+
+        onOwnerQueryChanged: {
+            const query = ownerQuery;
+            pid = query ? -1 : 0;
+            if (!query)
+                return;
+            DMSService.dbusCall("session", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "GetConnectionUnixProcessID", [query.name], response => {
+                    if (!playerAudio || query !== ownerQuery)
+                        return;
+                    const value = response?.result?.values?.[0];
+                    pid = Number.isInteger(value) && value > 0 ? value : 0;
+                });
+        }
+
+        function appKey(value) {
+            return String(value || "").toLowerCase().replace(/\.desktop$/, "").replace(/[\s_-]/g, "");
+        }
+
+        function matchesApp(node, candidate) {
+            const props = node.properties;
+            const keys = [candidate.identity, candidate.desktopEntry, candidate.dbusName?.split(".")[3]].map(appKey).filter(Boolean);
+            return [props["application.id"], props["application.process.binary"], props["application.name"], node.name]
+                .some(value => value && keys.includes(appKey(value)));
+        }
+
+        readonly property var candidates: {
+            if (!player || pid < 0)
+                return [];
+            const streams = Pipewire.nodes.values.filter(node => node?.audio && node.isStream && node.isSink
+                && !["Notification", "Event", "System"].includes(node.properties["media.role"]));
+            const owned = streams.filter(node => pid > 0 && Number(node.properties["application.process.id"]) === pid);
+            if (owned.length)
+                return owned;
+            // Native PipeWire clients may only publish a PID on the client,
+            // and browsers often play through a separate audio process.
+            return streams.filter(node => matchesApp(node, player) && !MprisController.availablePlayers.some(
+                other => other && other !== player && matchesApp(node, other)));
+        }
+        readonly property var links: candidates.length ? Pipewire.links.values.filter(link =>
+            candidates.includes(link?.source) && link.target?.audio && link.target.isSink && !link.target.isStream) : []
+        objects: links
+
+        readonly property var stream: {
+            if (candidates.length <= 1)
+                return candidates[0] ?? null;
+            const named = candidates.filter(node => root.trackTitle && node.properties["media.name"] === root.trackTitle);
+            if (named.length === 1)
+                return named[0];
+            const live = candidates.filter(node => links.some(link => link.source === node && link.state === PwLinkState.Active));
+            return root.playing && live.length === 1 ? live[0] : null;
+        }
+        readonly property var sink: {
+            if (!stream)
+                return null;
+            const outputs = links.filter(link => link.source === stream && link.state !== PwLinkState.Error);
+            // Stereo links share a target. Don't guess during a split route.
+            const target = outputs[0]?.target ?? null;
+            return outputs.every(link => link.target === target) ? target : null;
+        }
+    }
+
+    // Tap the selected player's stream before it mixes with other applications.
     PwNodePeakMonitor {
         id: outputMonitor
-        enabled: root.showVisualizer && root.shouldDisplay && root.playing && root.surfaceLive
-            && root.visible && (root.Window.window?.visible ?? false) && AudioService.pipewireReady && !!AudioService.sink
-        node: enabled ? AudioService.sink : null
+        enabled: playerAudio.visualize && !!playerAudio.stream
+        node: enabled ? playerAudio.stream : null
 
         // A limited channel can stay near full scale while the other still moves.
         readonly property real inputLevel: {
@@ -1008,7 +1085,7 @@ PluginComponent {
 
         required property Loader panel
         property bool devices: false
-        readonly property var current: devices ? AudioService.sink : root.activePlayer
+        readonly property var current: devices ? playerAudio.sink : root.activePlayer
         readonly property bool expanded: panel.sourceComponent === pickerComponent
         readonly property string label: devices ? "播放设备" : "收听来源"
 
@@ -1048,9 +1125,67 @@ PluginComponent {
         signal dismissed()
         readonly property bool devices: selector.devices
         // Match the DMS media panel, including its player exclusions and hidden outputs.
-        readonly property var choices: devices ? AudioService.getAvailableSinks()
-            : MprisController.availablePlayers.filter(p => p && (p === root.activePlayer || !MprisController.isIdle(p)))
+        readonly property var choices: {
+            if (!devices)
+                return MprisController.availablePlayers.filter(p => p && (p === root.activePlayer || !MprisController.isIdle(p)));
+            if (!playerAudio.stream && !pending)
+                return [];
+            return AudioService.getAvailableSinks().filter(node => node && !node.isStream);
+        }
         readonly property int rowHeight: Math.max(40, Math.ceil(Theme.fontSizeMedium * 1.6) + 2 * Theme.spacingS)
+        property var pending: null
+        property bool failed: false
+
+        function moveStream(target) {
+            const stream = playerAudio.stream;
+            const serial = target.properties?.["object.serial"];
+            if (!Number.isInteger(stream?.id) || stream.id <= 0 || !/^[1-9]\d*$/.test(serial)) {
+                failed = true;
+                return;
+            }
+            // WirePlumber takes the stream's node id but the sink's object serial.
+            // Only the new PipeWire link confirms that the move actually took effect.
+            const request = {stream, target};
+            pending = request;
+            failed = false;
+            moveTimeout.restart();
+            Proc.runCommand("", ["pw-metadata", "-n", "default", String(stream.id), "target.object", String(serial), "Spa:Id"],
+                (output, code) => {
+                    if (picker && pending === request && code !== 0)
+                        moveFailed();
+                }, 0, moveTimeout.interval, picker);
+        }
+
+        function moveFailed() {
+            moveTimeout.stop();
+            pending = null;
+            failed = true;
+        }
+
+        Timer {
+            id: moveTimeout
+            interval: 2500
+            onTriggered: picker.moveFailed()
+        }
+
+        onChoicesChanged: {
+            if (pending && !choices.includes(pending.target))
+                moveFailed();
+        }
+
+        Connections {
+            target: playerAudio
+            enabled: !!picker.pending
+            function onSinkChanged() {
+                if (playerAudio.sink && playerAudio.stream === picker.pending.stream && playerAudio.sink === picker.pending.target)
+                    picker.dismissed();
+            }
+            function onCandidatesChanged() {
+                // Active links can briefly disappear while WirePlumber reconnects.
+                if (!playerAudio.candidates.includes(picker.pending.stream))
+                    picker.moveFailed();
+            }
+        }
 
         implicitHeight: options.y + options.height + Theme.spacingXS
         color: Qt.alpha(Theme.cardSurface, 1)
@@ -1070,7 +1205,8 @@ PluginComponent {
             anchors.leftMargin: Theme.spacingM
             anchors.right: closeButton.left
             anchors.verticalCenter: closeButton.verticalCenter
-            text: picker.devices ? "播放设备（系统默认输出）" : "收听来源"
+            text: !picker.devices ? "收听来源" : picker.pending ? "正在切换播放设备…"
+                : picker.failed ? "切换失败，请重试" : "播放设备（当前播放器）"
             color: Theme.surfaceVariantText
             font.pixelSize: Theme.fontSizeSmall
             wrapMode: Text.NoWrap
@@ -1105,7 +1241,13 @@ PluginComponent {
             StyledText {
                 anchors.centerIn: parent
                 visible: options.count === 0
-                text: picker.devices ? "暂无可用的播放设备" : "暂无可用的播放器"
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: !picker.devices ? "暂无可用的播放器"
+                    : !AudioService.pipewireReady ? "暂无可用的播放设备"
+                    : playerAudio.pid < 0 ? "正在查找播放器…"
+                    : !playerAudio.candidates.length ? "未找到当前播放器的音频流"
+                    : !playerAudio.stream ? "无法区分多个播放音频流" : "暂无可用的播放设备"
                 color: Theme.surfaceVariantText
                 font.pixelSize: Theme.fontSizeMedium
             }
@@ -1130,15 +1272,18 @@ PluginComponent {
                 border.color: Theme.focusRingColor
                 Accessible.name: caption.text
                 tooltipText: caption.truncated ? caption.text : ""
+                property var pressedStream
+                onPressed: pressedStream = playerAudio.stream
                 onClicked: {
-                    if (!modelData || !picker.choices.includes(modelData))
+                    if (!modelData || !picker.choices.includes(modelData) || picker.pending)
                         return;
-                    if (!isSelected) {
-                        if (picker.devices)
-                            AudioService.setSink(modelData);
-                        else
-                            MprisController.setActivePlayer(modelData);
+                    if (picker.devices && !isSelected) {
+                        if (pressedStream === playerAudio.stream)
+                            picker.moveStream(modelData);
+                        return;
                     }
+                    if (!isSelected)
+                        MprisController.setActivePlayer(modelData);
                     picker.dismissed();
                 }
 
@@ -1277,6 +1422,8 @@ PluginComponent {
             // A short or missing transcript still needs enough room to choose a player or output.
             implicitHeight: Math.max(popoutColumn.implicitHeight, selectionPanel.item
                 ? selectionPanel.y - popoutColumn.y + selectionPanel.height : 0) + 2 * (contentInset - halfPadding)
+            Component.onCompleted: ++playerAudio.popouts
+            Component.onDestruction: --playerAudio.popouts
             onShowingChanged: if (!showing) selectionPanel.sourceComponent = null
 
             // The user can move focus back to the transport while the picker is open.

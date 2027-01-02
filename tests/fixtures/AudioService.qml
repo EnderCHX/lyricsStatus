@@ -4,6 +4,10 @@ import QtQuick
 QtObject {
     property bool pipewireReady: true
     property QtObject output: QtObject {
+        property bool isSink: true
+        property bool isStream: false
+        property bool audio: true
+        property var properties: ({"object.serial": "421"})
         property string name: "扬声器"
         property string icon: "speaker"
         property real level: 0

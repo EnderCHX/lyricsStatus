@@ -344,7 +344,7 @@ PluginSettings {
         id: visualizerToggle
         settingKey: "showVisualizer"
         label: "状态栏音乐可视化"
-        description: "随系统输出音量绘制波形。竖栏中，左侧和右侧分别对应歌词上方和下方。"
+        description: "只显示当前收听来源的波形。竖栏中，左侧和右侧分别对应歌词上方和下方。"
         defaultValue: SettingsData.audioVisualizerEnabled === true
         onDefaultValueChanged: if (isInitialized) loadValue()
     }

@@ -2,6 +2,7 @@ import QtQuick
 import QtTest
 import Quickshell.Io
 import Quickshell.Services.Mpris
+import Quickshell.Services.Pipewire
 import qs.Common
 import qs.DCommon.Common
 import qs.Services
@@ -21,15 +22,39 @@ Item {
     Loader { id: vertical; sourceComponent: widget.verticalBarPill }
     Loader { id: popup; y: 80; width: widget.popoutWidth - 32; sourceComponent: widget.popoutContent }
     MprisPlayer { id: secondPlayer; isPlaying: false; canGoNext: false; trackTitle: "第二个播放器"; identity: "浏览器" }
+    component PlaybackStream: QtObject {
+        required property int nodeId
+        readonly property int id: nodeId
+        required property string name
+        property var properties: ({})
+        property bool isSink: true
+        readonly property bool isStream: true
+        readonly property bool audio: true
+        property real level: 0
+        property var levels: null
+    }
+    PlaybackStream { id: music; nodeId: 92; name: "音乐播放器" }
+    PlaybackStream { id: browser; nodeId: 94; name: "浏览器" }
+    Component { id: streamFactory; PlaybackStream {} }
     QtObject {
         id: headphones
+        property bool isSink: true
+        property bool isStream: false
+        property bool audio: true
+        property var properties: ({"object.serial": "782"})
         property string name: "无线耳机"
         property string icon: "headset"
         property real level: 0
     }
     Component {
         id: outputFactory
-        QtObject { required property string name }
+        QtObject {
+            required property string name
+            required property var properties
+            property bool isSink: true
+            property bool isStream: false
+            property bool audio: true
+        }
     }
 
     Component {
@@ -77,6 +102,14 @@ Item {
             Style.settings = {reduceMotion: true};
         }
 
+        function stream(id, name, props = {}) {
+            return createTemporaryObject(streamFactory, widget, {nodeId: id, name, properties: props});
+        }
+
+        function link(source, target, state = PwLinkState.Active) {
+            return {source, target, state};
+        }
+
         function init() {
             failOnWarning(/.*/);
             PopoutManager.current?.close();
@@ -90,16 +123,24 @@ Item {
             PluginService.saved = {};
             tryCompare(AudioService, "monitors", 0);
             AudioService.pipewireReady = true;
+            music.levels = null;
+            music.level = browser.level = 0;
             AudioService.output.levels = null;
             AudioService.output.level = 0;
             headphones.level = 0;
             AudioService.sink = AudioService.output;
             AudioService.outputs = [AudioService.output, headphones];
             AudioService.selections = 0;
+            Pipewire.nodes.values = [music, browser, AudioService.output, headphones];
+            Pipewire.links.values = [link(music, AudioService.output), link(browser, headphones)];
+            Proc.moves = [];
             LyricsService.allowed = true;
             DMSService.isConnected = false;
             DMSService.reads = [];
+            DMSService.ownerQueries = [];
             player.dbusName = "";
+            player.desktopEntry = "";
+            secondPlayer.dbusName = "";
             ProcessLog.starts = 0;
             ProcessLog.failToStart = false;
             player.trackTitle = "测试曲目";
@@ -2207,8 +2248,8 @@ Item {
             compare(side.length, 6);
             verify(side.every(bar => bar.height === 2));
             // A transient shorter than the sample interval should still appear once.
-            AudioService.output.level = 1.5;
-            AudioService.output.level = 0.25;
+            music.level = 1.5;
+            music.level = 0.25;
             tryVerify(() => side[5].height > waveform.height * 0.4);
             const hit = side[5].height;
             tryCompare(side[4], "height", hit);
@@ -2222,12 +2263,46 @@ Item {
             compare(background[0].height, 0);
             compare(background[background.length - 1].height, afterHit);
             AudioService.sink = headphones;
-            verify(background.every(bar => bar.height === 0));
+            compare(findChild(widget, "peakMonitor").node, music);
+            compare(background[background.length - 1].height, afterHit);
+            Pipewire.links.values = [link(music, headphones)];
+            compare(background[background.length - 1].height, afterHit);
             Theme.reduceMotion = false;
-            headphones.level = 1;
+            music.level = 1;
             tryVerify(() => background[background.length - 1].height > waveform.height * 0.4);
-            headphones.level = 0;
+            music.level = 0;
             tryCompare(background[background.length - 1], "height", 0);
+        }
+
+        function test_visualizerSourceIsolation() {
+            Pipewire.links.values = [link(music, AudioService.output), link(browser, AudioService.output)];
+            secondPlayer.isPlaying = true;
+            PluginService.saved = {showVisualizer: true, visualizerPosition: "background"};
+            const monitor = findChild(widget, "peakMonitor");
+            compare(monitor.node, music);
+            browser.level = 1;
+            AudioService.output.level = 1;
+            monitor.sample();
+            compare(monitor.inputLevel, 0);
+            compare(monitor.samples.length, 0);
+
+            mouseClick(openChoices(sourceButton, 2).itemAtIndex(1));
+            compare(deviceButton.current, AudioService.output);
+            compare(monitor.node, browser);
+            monitor.sample();
+            verify(monitor.samples[0] > 0);
+            mouseClick(openChoices(sourceButton, 2).itemAtIndex(0));
+            compare(monitor.node, music);
+            compare(monitor.samples.length, 0);
+            music.level = 0.25;
+            compare(monitor.inputLevel, 0.25);
+            browser.level = 0;
+            AudioService.output.level = 0.6;
+            compare(monitor.inputLevel, 0.25);
+            Pipewire.nodes.values = [browser, AudioService.output];
+            compare(monitor.node, null);
+            compare(AudioService.monitors, 0);
+            compare(Proc.moves.length, 0);
         }
 
         function test_visualizerCompressedMusic_data() {
@@ -2248,9 +2323,9 @@ Item {
             for (let beat = 0; beat < 4; ++beat) {
                 for (const rise of [0, 0.005, 0.015, 0.02, 0.015, 0.005]) {
                     if (data.repeated)
-                        AudioService.output.levels = [1, 1];
+                        music.levels = [1, 1];
                     const value = data.base + rise;
-                    AudioService.output.levels = [data.limited ? 1 : value, value];
+                    music.levels = [data.limited ? 1 : value, value];
                     monitor.sample();
                 }
             }
@@ -2271,7 +2346,7 @@ Item {
             const monitor = findChild(widget, "peakMonitor");
             const bars = waveformBars(horizontalWaveform.item);
             function hold(level) {
-                AudioService.output.level = level;
+                music.level = level;
                 for (let i = 0; i <= monitor.capacity; ++i)
                     monitor.sample();
                 const height = bars[0].height;
@@ -2284,19 +2359,19 @@ Item {
             verify(quiet > 2 && quiet < loud);
             compare(hold(0), 2);
             compare(monitor.samples.length, 0);
-            AudioService.output.level = 1;
+            music.level = 1;
             monitor.sample();
             compare(bars[5].height, loud);
         }
 
         function test_visualizerSubscription() {
             const width = horizontal.implicitWidth;
-            AudioService.sink = null;
+            Pipewire.nodes.values = [AudioService.output];
             PluginService.saved = {showVisualizer: true};
             compare(AudioService.monitors, 0);
             verify(!horizontalWaveform.item);
             compare(horizontal.implicitWidth, width);
-            AudioService.sink = AudioService.output;
+            Pipewire.nodes.values = [music, AudioService.output];
             tryVerify(() => horizontal.implicitWidth > width);
             compare(AudioService.monitors, 1);
             AudioService.pipewireReady = false;
@@ -2854,17 +2929,24 @@ Item {
             verify(deviceButton.tooltipText.includes(AudioService.output.name));
             compare(deviceButton.iconName, "speaker");
             const list = openChoices(deviceButton, 2);
+            verify(list.Accessible.name.includes("当前播放器"));
             compare(AudioService.refs, 1);
             verify(popup.height > height);
             verify(list.itemAtIndex(0).Accessible.selected);
             compare(list.itemAtIndex(1).Accessible.name, headphones.name);
             mouseClick(list.itemAtIndex(1));
+            compare(Proc.moves.length, 1);
+            compare(Proc.moves[0].command, ["pw-metadata", "-n", "default", "92", "target.object", "782", "Spa:Id"]);
+            Proc.moves[0].callback("", 0);
+            verify(deviceButton.expanded);
+            compare(findChild(widget, "peakMonitor").node, music);
+            Pipewire.links.values = [link(browser, headphones), link(music, headphones)];
             verify(!deviceButton.expanded);
             tryCompare(AudioService, "refs", 0);
             tryCompare(popup, "height", height);
-            compare(AudioService.selections, 1);
-            compare(AudioService.sink, headphones);
-            compare(findChild(widget, "peakMonitor").node, headphones);
+            compare(AudioService.selections, 0);
+            compare(AudioService.sink, AudioService.output);
+            compare(findChild(widget, "peakMonitor").node, music);
             compare(deviceButton.iconName, "headset");
             verify(deviceButton.tooltipText.includes(headphones.name));
             compare(MprisController.selections, 0);
@@ -2873,8 +2955,226 @@ Item {
             const reopened = openChoices(deviceButton, 2);
             verify(reopened.itemAtIndex(1).Accessible.selected);
             mouseClick(reopened.itemAtIndex(1));
-            compare(AudioService.selections, 1);
+            compare(Proc.moves.length, 1);
+            compare(AudioService.selections, 0);
             tryCompare(AudioService, "refs", 0);
+        }
+
+        function test_audioFollowsPlayer() {
+            PluginService.saved = {showVisualizer: true};
+            secondPlayer.isPlaying = true;
+            const monitor = findChild(widget, "peakMonitor");
+            compare(monitor.node, music);
+            mouseClick(openChoices(sourceButton, 2).itemAtIndex(1));
+            compare(monitor.node, browser);
+            compare(deviceButton.current, headphones);
+            compare(Proc.moves.length, 0);
+
+            // DMS can also expose application streams in its output list.
+            AudioService.outputs = [AudioService.output, browser, headphones];
+            const list = openChoices(deviceButton, 2);
+            verify(list.itemAtIndex(1).Accessible.selected);
+            keyClick(Qt.Key_Up);
+            keyClick(Qt.Key_Return);
+            compare(Proc.moves.length, 1);
+            compare(Proc.moves[0].command, ["pw-metadata", "-n", "default", "94", "target.object", "421", "Spa:Id"]);
+            Pipewire.links.values = [link(music, AudioService.output)];
+            compare(deviceButton.current, null);
+            compare(monitor.node, browser);
+            verify(deviceButton.expanded);
+            Pipewire.links.values = [link(music, AudioService.output), link(browser, AudioService.output)];
+            compare(monitor.node, browser);
+            compare(deviceButton.current, AudioService.output);
+            verify(!deviceButton.expanded);
+            compare(AudioService.selections, 0);
+            // An external route change must keep the same stream monitor.
+            popup.active = false;
+            try {
+                Pipewire.links.values = [link(music, AudioService.output), link(browser, headphones)];
+                compare(monitor.node, browser);
+                compare(Proc.moves.length, 1);
+            } finally {
+                popup.active = true;
+            }
+        }
+
+        function test_audioPlayerPid() {
+            PluginService.saved = {showVisualizer: true};
+            const monitor = findChild(widget, "peakMonitor");
+            const one = stream(51, "helper", {"application.process.id": "101"});
+            const two = stream(52, "helper", {"application.process.id": "102"});
+            Pipewire.nodes.values = [music, one, two];
+            Pipewire.links.values = [link(music, AudioService.output), link(one, AudioService.output), link(two, headphones)];
+            secondPlayer.identity = player.identity;
+            secondPlayer.isPlaying = true;
+            player.dbusName = "org.mpris.MediaPlayer2.lab.instance1";
+            secondPlayer.dbusName = "org.mpris.MediaPlayer2.lab.instance2";
+            DMSService.isConnected = true;
+            compare(monitor.node, null);
+            MprisController.activePlayer = secondPlayer;
+            compare(DMSService.ownerQueries.length, 2);
+            const [first, second] = DMSService.ownerQueries;
+            compare(first.name, player.dbusName);
+            compare(second.name, secondPlayer.dbusName);
+            second.callback({result: {values: [102]}});
+            compare(monitor.node, two);
+            first.callback({result: {values: [101]}});
+            compare(monitor.node, two);
+            mouseClick(openChoices(deviceButton, 2).itemAtIndex(0));
+            compare(Proc.moves[0].command[3], "52");
+            Pipewire.links.values = [link(one, AudioService.output), link(two, AudioService.output)];
+            verify(!deviceButton.expanded);
+            compare(AudioService.selections, 0);
+            DMSService.isConnected = false;
+            compare(monitor.node, null);
+        }
+
+        function test_audioNativeStream() {
+            PluginService.saved = {showVisualizer: true};
+            const monitor = findChild(widget, "peakMonitor");
+            const native = stream(80, "output", {"application.name": "Quaver Astra"});
+            player.dbusName = "org.mpris.MediaPlayer2.QuaverAstra";
+            Pipewire.nodes.values = [native];
+            Pipewire.links.values = [link(native, headphones), link(native, headphones)];
+            DMSService.isConnected = true;
+            DMSService.ownerQueries[0].callback({result: {values: [123]}});
+            compare(monitor.node, native);
+
+            // Some players replace their stream between tracks.
+            player.desktopEntry = "org.example.Media.desktop";
+            const replacement = stream(81, "new", {"application.id": "org.example.Media"});
+            Pipewire.nodes.values = [replacement];
+            compare(monitor.node, replacement);
+            compare(deviceButton.current, null);
+            Pipewire.links.values = [link(replacement, AudioService.output), link(replacement, headphones)];
+            compare(monitor.node, replacement);
+            compare(deviceButton.current, null);
+            Pipewire.links.values = [link(replacement, AudioService.output)];
+            compare(monitor.node, replacement);
+            compare(deviceButton.current, AudioService.output);
+            compare(DMSService.ownerQueries.length, 1);
+            compare(Proc.moves.length, 0);
+        }
+
+        function test_audioUnknownStream() {
+            PluginService.saved = {showVisualizer: true};
+            const monitor = findChild(widget, "peakMonitor");
+            const notification = stream(88, player.identity, {"media.role": "Notification"});
+            const capture = Object.assign(stream(89, player.identity), {isSink: false});
+            const unrelated = stream(90, player.identity + "助手");
+            Pipewire.nodes.values = [notification, capture, unrelated];
+            Pipewire.links.values = [link(notification, AudioService.output), link(capture, AudioService.output),
+                                      link(unrelated, headphones)];
+            compare(monitor.node, null);
+            compare(deviceButton.current, null);
+            const list = openChoices(deviceButton, 0);
+            mouseClick(list);
+            compare(Proc.moves.length, 0);
+            const other = stream(93, player.identity);
+            Pipewire.nodes.values = [music, other];
+            Pipewire.links.values = [link(music, AudioService.output), link(other, headphones)];
+            compare(list.count, 0);
+            compare(monitor.node, null);
+            Pipewire.links.values = [link(music, AudioService.output, PwLinkState.Paused), link(other, headphones)];
+            tryCompare(list, "count", 2);
+            compare(monitor.node, other);
+            player.isPlaying = false;
+            compare(monitor.node, null);
+            compare(list.count, 0);
+            Pipewire.nodes.values = [music];
+            tryCompare(list, "count", 2);
+            compare(deviceButton.current, AudioService.output);
+            keyClick(Qt.Key_Escape);
+            compare(AudioService.selections, 0);
+        }
+
+        function test_audioTrackMatch() {
+            const named = stream(96, player.identity, {"media.name": player.trackTitle});
+            Pipewire.nodes.values = [music, named];
+            Pipewire.links.values = [link(music, AudioService.output), link(named, headphones)];
+            PluginService.saved = {showVisualizer: true};
+            const monitor = findChild(widget, "peakMonitor");
+            compare(monitor.node, named);
+            const list = openChoices(deviceButton, 2);
+            mouseClick(list.itemAtIndex(0));
+            compare(Proc.moves[0].command[3], "96");
+            // The selected stream vanishes while the request is in flight.
+            Pipewire.nodes.values = [music];
+            Pipewire.links.values = [link(music, AudioService.output)];
+            Proc.moves[0].callback("", 0);
+            verify(deviceButton.expanded);
+            verify(list.Accessible.name.includes("失败"));
+            compare(monitor.node, music);
+            compare(Proc.moves.length, 1);
+            compare(AudioService.selections, 0);
+            keyClick(Qt.Key_Escape);
+        }
+
+        function test_deviceSwitchFailure() {
+            PluginService.saved = {showVisualizer: true};
+            const monitor = findChild(widget, "peakMonitor");
+            const list = openChoices(deviceButton, 2);
+            mouseClick(list.itemAtIndex(1));
+            mouseClick(list.itemAtIndex(1));
+            compare(Proc.moves.length, 1);
+            Proc.moves[0].callback("", 1);
+            verify(list.Accessible.name.includes("失败"));
+            verify(list.itemAtIndex(0).Accessible.selected);
+            compare(monitor.node, music);
+            mouseClick(list.itemAtIndex(1));
+            compare(Proc.moves.length, 2);
+            Proc.moves[1].callback("", 0);
+            // A successful command with no new link isn't a successful switch.
+            tryVerify(() => list.Accessible.name.includes("失败"), 3200);
+            compare(deviceButton.current, AudioService.output);
+            compare(monitor.node, music);
+            mouseClick(list.itemAtIndex(1));
+            compare(Proc.moves.length, 3);
+            Pipewire.links.values = [link(music, headphones)];
+            verify(!deviceButton.expanded);
+            compare(monitor.node, music);
+            compare(deviceButton.current, headphones);
+            compare(AudioService.selections, 0);
+        }
+
+        function test_deviceStreamChangesDuringPress() {
+            Pipewire.links.values = [link(music, AudioService.output), link(browser, AudioService.output)];
+            const list = openChoices(deviceButton, 2);
+            mousePress(list.itemAtIndex(1));
+            MprisController.activePlayer = secondPlayer;
+            mouseRelease(list, 20, list.height - 10);
+            compare(Proc.moves.length, 0);
+            compare(AudioService.selections, 0);
+            if (deviceButton.expanded)
+                keyClick(Qt.Key_Escape);
+        }
+
+        function test_deviceReconnect() {
+            const idle = stream(59, player.identity);
+            const paused = link(idle, AudioService.output, PwLinkState.Paused);
+            Pipewire.nodes.values = [music, idle];
+            Pipewire.links.values = [paused, link(music, AudioService.output)];
+            PluginService.saved = {showVisualizer: true};
+            const monitor = findChild(widget, "peakMonitor");
+            const list = openChoices(deviceButton, 2);
+            mouseClick(list.itemAtIndex(1));
+            compare(Proc.moves[0].command[3], "92");
+            Pipewire.links.values = [paused];
+            compare(monitor.node, null);
+            verify(list.Accessible.name.includes("正在切换"));
+            Pipewire.links.values = [paused, link(music, headphones)];
+            compare(monitor.node, music);
+            compare(deviceButton.current, headphones);
+            verify(!deviceButton.expanded);
+
+            const reopened = openChoices(deviceButton, 2);
+            mouseClick(reopened.itemAtIndex(0));
+            AudioService.outputs = [headphones];
+            tryVerify(() => reopened.Accessible.name.includes("失败"));
+            compare(monitor.node, music);
+            compare(deviceButton.current, headphones);
+            compare(AudioService.selections, 0);
+            keyClick(Qt.Key_Escape);
         }
 
         function test_choiceUpdates() {
@@ -2898,6 +3198,9 @@ Item {
             const outputs = openChoices(deviceButton, 0);
             verify(!sourceButton.expanded);
             AudioService.pipewireReady = true;
+            compare(outputs.count, 0);
+            MprisController.activePlayer = player;
+            MprisController.availablePlayers = [player];
             tryCompare(outputs, "count", 2);
             verify(waitForPolish(popup.Window.window));
             // Unplug the pressed device before release.
@@ -2908,8 +3211,9 @@ Item {
             compare(AudioService.selections, 0);
             verify(waitForPolish(popup.Window.window));
             mouseClick(outputs.itemAtIndex(0));
-            compare(AudioService.sink, AudioService.output);
-            compare(AudioService.selections, 1);
+            compare(AudioService.sink, null);
+            compare(AudioService.selections, 0);
+            compare(Proc.moves.length, 0);
             tryCompare(AudioService, "refs", 0);
         }
 
@@ -2959,9 +3263,10 @@ Item {
         function test_choiceScroll() {
             popup.width = 290;
             const outputs = Array.from({length: 12}, (_, i) => createTemporaryObject(
-                outputFactory, widget, {name: "测试播放设备名称很长很长很长很长很长 " + i}));
+                outputFactory, widget, {name: "测试播放设备名称很长很长很长很长很长 " + i,
+                                        properties: {"object.serial": String(900 + i)}}));
             AudioService.outputs = outputs;
-            AudioService.sink = outputs[11];
+            Pipewire.links.values = [link(music, outputs[11])];
             const list = openChoices(deviceButton, outputs.length);
             verify(list.contentHeight > list.height);
             tryVerify(() => list.atYEnd);
@@ -2971,10 +3276,13 @@ Item {
             mouseWheel(list, 40, 30, 0, 1200);
             tryVerify(() => list.atYBeginning && !list.moving);
             mouseClick(list.itemAtIndex(0));
-            compare(AudioService.sink, outputs[0]);
-            compare(AudioService.selections, 1);
+            compare(Proc.moves.length, 1);
+            compare(Proc.moves[0].command[5], "900");
+            Pipewire.links.values = [link(music, outputs[0])];
+            compare(AudioService.sink, AudioService.output);
+            compare(AudioService.selections, 0);
             verify(!deviceButton.expanded);
-            AudioService.sink = AudioService.output;
+            Pipewire.links.values = [link(music, AudioService.output)];
             AudioService.outputs = [AudioService.output, headphones];
         }
 

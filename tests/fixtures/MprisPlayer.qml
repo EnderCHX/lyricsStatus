@@ -3,6 +3,7 @@ import Quickshell.Services.Mpris
 
 QtObject {
     property string identity: "音乐播放器"
+    property string desktopEntry: ""
     property string dbusName: ""
     property bool isPlaying: true
     property bool stopped: false

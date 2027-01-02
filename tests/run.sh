@@ -48,7 +48,9 @@ qml_module Quickshell.Widgets "$work/ClippingRectangle.qml"
 qml_module Quickshell.Io "$fixtures"/{Process,ProcessLog,StdioCollector}.qml
 singleton MprisPlaybackState 'enum State { Stopped, Playing, Paused }'
 qml_module Quickshell.Services.Mpris "$fixtures/MprisPlayer.qml" "$work/MprisPlaybackState.qml"
-qml_module Quickshell.Services.Pipewire "$fixtures/PwNodePeakMonitor.qml"
+singleton PwLinkState 'enum State { Error, Unlinked, Init, Negotiating, Allocating, Paused, Active }'
+printf 'import QtQuick\nQtObject { property var objects: [] }\n' > PwObjectTracker.qml
+qml_module Quickshell.Services.Pipewire "$fixtures"/{Pipewire,PwNodePeakMonitor}.qml "$work"/{PwLinkState,PwObjectTracker}.qml
 # Exercise the installed LyricsController and bar mouse handlers without a backend.
 singleton MediaOptions 'property var enabledLyricsProviders: []; property bool waveProgress: false'
 singleton PopoutMetrics 'readonly property int contentPadding: 16'
@@ -57,7 +59,7 @@ singleton LayerShell 'function envUsesOverlay(name, fallback) { return false; }'
 singleton BlurService 'readonly property bool enabled: false'
 singleton BarWidgetService 'function registrationForItem(item) { return null; }'
 singleton CompositorService 'function getScreenScale(screen) { return 1; } function framePeerSurfacesUseOverlayForScreen(screen) { return false; }'
-qml_module qs.Common "$fixtures"/{Theme,PopoutManager,SettingsData}.qml "$work"/{MediaOptions,PopoutMetrics,Log,LayerShell}.qml \
+qml_module qs.Common "$fixtures"/{Theme,PopoutManager,SettingsData,Proc}.qml "$work"/{MediaOptions,PopoutMetrics,Log,LayerShell}.qml \
     "$dms/DCommon/Common/I18n.qml" "$dms"/Common/{ElevationShadow,Timing}.qml
 qml_module qs.Modules.DDash "$fixtures/DashMetrics.qml"
 qml_module qs.Modules.DBar "$fixtures/BarMetrics.qml"
