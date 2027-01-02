@@ -4,21 +4,22 @@
 
 ## 安装
 
-在项目根目录执行以下命令，只复制插件文件和说明文档。
+在项目根目录执行以下命令。安装脚本会将 `plugin.json`、两个入口文件、`qml/` 下的组件和脚本以及说明文档复制到 `${XDG_CONFIG_HOME:-$HOME/.config}/dms/plugins/lyricsStatus/`，保留已有设置。也可以将目标目录作为第一个参数传入。
 
 ```sh
-install -Dm644 -t ~/.config/dms/plugins/lyricsStatus \
-    plugin.json LyricsStatus.qml LyricsStatusSettings.qml README.md
+./install.sh
 ```
 
 首次安装后重启 DMS，在 **Settings → Bar → Add Widget** 中添加 **Lyrics Status**。
 
-更新已启用的插件时，复制文件后运行以下命令。状态返回 `loaded` 表示已加载。
+更新已启用的插件时，重新运行 `./install.sh` 后执行以下命令。状态返回 `loaded` 表示已加载。
 
 ```sh
 dms ipc call plugins reload lyricsStatus
 dms ipc call plugins status lyricsStatus
 ```
+
+手动打包时请保留 `qml/` 的目录结构。DMS 会缓存已导入的 QML 组件。如果更新后仍显示旧界面，或新增文件时报 `File name case mismatch`，请重启 DMS。
 
 如果没有歌词，请先在 DMS 的媒体设置中打开歌词功能。播放器可以通过 MPRIS 随曲目提供歌词，也可以在 DMS 中启用歌词提供器来查找歌词。插件不直接向第三方歌词网站发送请求，歌曲信息由 DMS 内置服务按照其当前配置处理。
 
@@ -97,3 +98,27 @@ dms ipc call plugins status lyricsStatus
 ## 说明
 
 歌词显示依赖播放客户端提供的 MPRIS 元数据和 DMS 已启用的歌词提供器。某些播放器只提供歌曲标题而不提供艺术家，歌词服务可能因此无法匹配。
+
+## 开发与测试
+
+`plugin.json` 指向两个独立入口：`LyricsStatus.qml` 负责组装状态栏、歌词弹窗并接入 DMS，`LyricsStatusSettings.qml` 负责设置页和配置读写。
+
+| 目录 | 职责 |
+| --- | --- |
+| `qml/lyrics/` | `LyricSession` 统一歌词来源和当前行，组合 LRC 解析、播放时钟、逐字高亮和翻译队列。`LyricStyle` 和 `KaraokeText` 提供共享样式和文本渲染。 |
+| `qml/audio/` | 识别当前播放器的 PipeWire 音频流、采集波形、切换输出并确认连接。 |
+| `qml/bar/` | 横竖栏共用 `BarState`，各自绘制歌词、换句动画、长句横滚和波形。 |
+| `qml/popup/` | 歌曲信息、播放控制、来源与设备选择、进度条、歌词列表和单行交互。 |
+| `qml/settings/` | 右键设置弹窗、状态栏与弹窗共用的歌词样式编辑器。 |
+
+每个控件实例只创建一个 `LyricSession` 和一个 `PlayerAudio`。子组件通过 `required property` 接收依赖。修改播放同步时从 `qml/lyrics/PlaybackClock.qml` 入手，横栏、竖栏和弹窗都使用这份时钟。
+
+运行测试需要已启动的 DMS 和 Qt 6 的 `qmllint`、`qmltestrunner`。如果 Qt 工具不在 `/usr/lib/qt6/bin`，可设置 `QT_BIN_DIR`。
+
+```sh
+./tests/run.sh          # 全部测试
+./tests/run.sh karaoke  # 只跑 tests/tst_karaoke.qml
+./tests/run.sh loading  # 验证两个入口独立加载、重载和释放订阅
+```
+
+脚本先检查全部 QML 和 JavaScript 文件，再用 `install.sh` 安装到临时目录，在 1、1.25、2 倍缩放下离屏测试。`tests/WidgetTest.qml` 提供共享界面和模拟播放器，各功能的用例位于 `tests/tst_*.qml`。测试不会操作实际播放器、切换系统音频设备或发出翻译请求。

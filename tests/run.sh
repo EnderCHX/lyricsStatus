@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run ./tests/run.sh with DMS running. Set QT_BIN_DIR if Qt 6 tools are elsewhere.
+# Run ./tests/run.sh [suite] with DMS running. Set QT_BIN_DIR if Qt 6 tools are elsewhere.
 set -euo pipefail
+shopt -s globstar
 
 cd "$(dirname "$0")/.."
 qt=${QT_BIN_DIR:-/usr/lib/qt6/bin}
@@ -12,12 +13,19 @@ for modules in "${XDG_RUNTIME_DIR:?}"/quickshell/vfs/*; do
     fi
 done
 [[ -n "$dms" ]] || { echo '请先启动 DMS。' >&2; exit 1; }
-"$qt/qmllint" -W 0 -I "$modules" -I /usr/share/dux-qt-runtime/qml LyricsStatus.qml LyricsStatusSettings.qml
+"$qt/qmllint" -W 0 -I "$modules" -I /usr/share/dux-qt-runtime/qml LyricsStatus.qml LyricsStatusSettings.qml qml/**/*.{qml,js}
 
 # Use DMS's controls and layout, but isolate settings, playback and translation requests.
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cp LyricsStatus.qml LyricsStatusSettings.qml tests/tst_popup.qml "$work"
+./install.sh "$work"
+input="$work/tests"
+mkdir "$input"
+cp tests/WidgetTest.qml tests/tst_*.qml "$input"
+if [[ $# -gt 0 ]]; then
+    input="$input/tst_$1.qml"
+    [[ -f "$input" ]] || { echo "未找到测试组：$1" >&2; exit 1; }
+fi
 fixtures="$PWD/tests/fixtures"
 cd "$work"
 
@@ -83,5 +91,5 @@ unset QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE DISPLAY WAYLAND_DISPLAY
 export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QML_DISABLE_DISK_CACHE=1
 for scale in 1 1.25 2; do
     echo "QT_SCALE_FACTOR=$scale"
-    QT_SCALE_FACTOR=$scale timeout 45s "$qt/qmltestrunner" -input tst_popup.qml -import "$work"
+    QT_SCALE_FACTOR=$scale timeout 60s "$qt/qmltestrunner" -input "$input" -import "$work"
 done
